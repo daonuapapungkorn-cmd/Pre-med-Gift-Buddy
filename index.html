@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gift Buddy 2027 — Secret Santa Wonderland ✨</title>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Google Fonts: Prompt -->
+  <link href="https://fonts.googleapis.com/css2?family=Prompt:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <!-- React 18 & Babel -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <style>
+    body { font-family: 'Prompt', sans-serif; background-color: #FFF9F0; color: #51443F; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    .animate-fadeIn { animation: fadeIn 0.4s ease-out forwards; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo, useCallback } = React;
+
+    // Simple Icon Helper using Lucide
+    const Icon = ({ name, className = "w-5 h-5" }) => {
+      useEffect(() => { if (window.lucide) window.lucide.createIcons(); });
+      return <i data-lucide={name} className={className}></i>;
+    };
+
+    // Cryptographic Utilities
+    function generateSecureToken() {
+      const array = new Uint8Array(32);
+      window.crypto.getRandomValues(array);
+      return Array.from(array, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    async function hashTokenSHA256(plainToken) {
+      if (!plainToken) return '';
+      const data = new TextEncoder().encode(plainToken.trim());
+      const hashBuffer = await window.crypto.subtle.digest('SHA-256', data);
+      return Array.from(new Uint8Array(hashBuffer)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    function getSecureRandomInt(max) {
+      const range = 4294967296;
+      const limit = range - (range % max);
+      const array = new Uint32Array(1);
+      let val;
+      do { window.crypto.getRandomValues(array); val = array[0]; } while (val >= limit);
+      return val % max;
+    }
+
+    function generateSecureDerangement(ids) {
+      const n = ids.length;
+      if (n < 3) throw new Error('ต้องมีสมาชิกอย่างน้อย 3 คนขึ้นไป');
+      const shuffled = [...ids];
+      for (let i = n - 1; i > 0; i--) {
+        const j = getSecureRandomInt(i);
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      }
+      return ids.map((giverId, idx) => ({ giver_id: giverId, receiver_id: shuffled[idx] }));
+    }
+
+    const INITIAL_EVENT = {
+      id: 'evt-2027-newyear',
+      name: 'Pre-med Gift Buddy 2027 ✨',
+      description: 'ร่วมส่งต่อความสุขและรอยยิ้มในเทศกาลปีใหม่ 2027 กับกิจกรรมจับบัดดี้แลกของขวัญสุดพิเศษ!',
+      event_date: '2027-01-05T18:30',
+      budget: 'เริ่มต้น70 บาท',
+      rules: '1. เก็บความลับสุดยอด ห้ามบอกใครเด็ดขาดว่าคุณจับได้ชื่อใคร\n2. เลือกซื้อของขวัญตาม Wishlist และงบประมาณที่กำหนด\n3. เขียนการ์ดอวยพรปีใหม่แนบมากับกล่องของขวัญ\n4. นำของขวัญมาแลกกันในวันจัดกิจกรรม!',
+      registration_status: 'OPEN',
+      draw_status: 'PENDING',
+    };
+
+    function App() {
+      const [view, setView] = useState('home');
+      const [token, setToken] = useState('');
+      const [event, setEvent] = useState(INITIAL_EVENT);
+      const [participants, setParticipants] = useState([]);
+      const [tokens, setTokens] = useState([]);
+      const [plainTokens, setPlainTokens] = useState({});
+      const [assignments, setAssignments] = useState([]);
+      const [isAdmin, setIsAdmin] = useState(false);
+      const [adminPass, setAdminPass] = useState('');
+      const [toast, setToast] = useState('');
+
+      // Form states
+      const [newNick, setNewNick] = useState('');
+      const [newDisp, setNewDisp] = useState('');
+      const [verifiedUser, setVerifiedUser] = useState(null);
+      const [wishForm, setWishForm] = useState({ nickname: '', display_name: '', wishlist: '', dislikes: '', preferences: '', notes: '' });
+      const [revealResult, setRevealResult] = useState(null);
+      const [boxOpened, setBoxOpened] = useState(false);
+
+      const notify = (msg) => { setToast(msg); setTimeout(() => setToast(''), 4000); };
+
+      useEffect(() => {
+        const params = new URLSearchParams(window.location.search);
+        const urlToken = params.get('token');
+        if (urlToken) { setToken(urlToken); setView('register'); }
+      }, []);
+
+      const addMember = async (e) => {
+        e.preventDefault();
+        if (!newNick.trim()) return;
+        const id = 'p-' + Date.now();
+        const plain = generateSecureToken();
+        const hash = await hashTokenSHA256(plain);
+        setParticipants(prev => [...prev, {
+          id, nickname: newNick.trim(), display_name: newDisp.trim() || newNick.trim(),
+          wishlist: '', dislikes: '', preferences: '', notes: '', registration_status: 'PENDING'
+        }]);
+        setTokens(prev => [...prev, { participant_id: id, token_hash: hash, revoked_at: null }]);
+        setPlainTokens(prev => ({ ...prev, [id]: plain }));
+        setNewNick(''); setNewDisp('');
+        notify('เพิ่มสมาชิกและสร้างลิงก์ส่วนตัวแล้ว!');
+      };
+
+      const verifyToken = async (tok) => {
+        const hash = await hashTokenSHA256(tok);
+        const rec = tokens.find(t => t.token_hash === hash && !t.revoked_at);
+        if (!rec) { notify('Token ไม่ถูกต้องหรือถูกยกเลิกแล้ว'); return null; }
+        const user = participants.find(p => p.id === rec.participant_id);
+        if (user) {
+          setVerifiedUser(user);
+          setWishForm({ ...user });
+        }
+        return user;
+      };
+
+      const saveWishlist = (e) => {
+        e.preventDefault();
+        if (!verifiedUser) return;
+        const updated = { ...verifiedUser, ...wishForm, registration_status: 'REGISTERED' };
+        setParticipants(prev => prev.map(p => p.id === updated.id ? updated : p));
+        setVerifiedUser(updated);
+        notify('บันทึก Wishlist เรียบร้อยแล้ว!');
+      };
+
+      const runDraw = () => {
+        if (participants.length < 3) return notify('ต้องมีสมาชิกอย่างน้อย 3 คน');
+        if (participants.some(p => p.registration_status !== 'REGISTERED')) return notify('สมาชิกทุกคนต้องลงทะเบียนให้ครบก่อน');
+        const pairs = generateSecureDerangement(participants.map(p => p.id));
+        setAssignments(pairs);
+        setEvent(prev => ({ ...prev, draw_status: 'COMPLETED', registration_status: 'CLOSED' }));
+        notify('จับฉลากสำเร็จครบทุกคนแล้ว!');
+      };
+
+      const openMyBuddy = async () => {
+        if (event.draw_status !== 'COMPLETED') return notify('Admin ยังไม่ได้เริ่มจับฉลาก');
+        const user = await verifyToken(token);
+        if (!user) return;
+        const pair = assignments.find(a => a.giver_id === user.id);
+        const receiver = participants.find(p => p.id === pair?.receiver_id);
+        if (receiver) {
+          setRevealResult({ giver: user, receiver });
+          setBoxOpened(true);
+        }
+      };
+
+      return (
+        <div className="min-h-screen pb-16">
+          {/* Header */}
+          <header className="sticky top-0 z-30 bg-[#FFF9F0]/90 backdrop-blur border-b border-[#F8C8DC] px-4 py-3">
+            <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2">
+              <button onClick={() => setView('home')} className="font-extrabold text-lg text-[#51443F] flex items-center gap-2">
+                <span className="p-2 rounded-xl bg-[#F8C8DC]">🎁</span>
+                <span>Gift Buddy <span className="text-[#D96B98]">2027</span></span>
+              </button>
+              <nav className="flex gap-1.5 text-xs sm:text-sm font-bold">
+                <button onClick={() => setView('home')} className={`px-3 py-2 rounded-xl ${view==='home'?'bg-[#51443F] text-white':'hover:bg-[#F8C8DC]/40'}`}>หน้าหลัก</button>
+                <button onClick={() => setView('register')} className={`px-3 py-2 rounded-xl ${view==='register'?'bg-[#F8C8DC]':'hover:bg-[#F8C8DC]/40'}`}>ลงทะเบียน</button>
+                <button onClick={() => { setBoxOpened(false); setView('reveal'); }} className={`px-3 py-2 rounded-xl ${view==='reveal'?'bg-[#FFE8A3]':'hover:bg-[#FFE8A3]/50'}`}>เปิดดูบัดดี้</button>
+                <button onClick={() => setView('admin')} className={`px-3 py-2 rounded-xl border border-[#51443F]/20 ${view==='admin'?'bg-[#CDEDE0]':''}`}>Admin</button>
+              </nav>
+            </div>
+          </header>
+
+          {toast && (
+            <div className="fixed bottom-5 right-5 z-50 bg-[#51443F] text-[#FFF9F0] px-5 py-3 rounded-2xl shadow-xl text-sm font-semibold animate-fadeIn">
+              ✨ {toast}
+            </div>
+          )}
+
+          <main className="max-w-5xl mx-auto px-4 pt-8">
+            {/* HOME */}
+            {view === 'home' && (
+              <div className="space-y-6 animate-fadeIn">
+                <div className="rounded-3xl bg-gradient-to-br from-[#F8C8DC]/70 via-[#FFF9F0] to-[#FFE8A3]/70 p-8 sm:p-12 border-2 border-white shadow-xl">
+                  <span className="px-3 py-1 rounded-full bg-white text-xs font-bold text-[#D96B98]">HAPPY NEW YEAR 2027</span>
+                  <h1 className="text-3xl sm:text-5xl font-extrabold mt-3 mb-4">{event.name}</h1>
+                  <p className="text-base sm:text-lg opacity-80 max-w-2xl mb-6">{event.description}</p>
+                  <div className="flex flex-wrap gap-3">
+                    <button onClick={() => setView('register')} className="px-6 py-3.5 rounded-2xl bg-[#51443F] text-white font-bold shadow-lg">🎁 เข้าร่วมกิจกรรม / กรอก Wishlist</button>
+                    <button onClick={() => setView('reveal')} className="px-6 py-3.5 rounded-2xl bg-[#FFE8A3] font-bold shadow">✨ เปิดดูบัดดี้ของฉัน</button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div className="bg-white p-5 rounded-3xl border border-[#F8C8DC]">
+                    <p className="text-xs opacity-60 font-bold">งบประมาณของขวัญ</p>
+                    <p className="text-xl font-extrabold mt-1">{event.budget}</p>
+                  </div>
+                  <div className="bg-white p-5 rounded-3xl border border-[#CDEDE0]">
+                    <p className="text-xs opacity-60 font-bold">ผู้เข้าร่วมกิจกรรม</p>
+                    <p className="text-xl font-extrabold mt-1">{participants.filter(p=>p.registration_status==='REGISTERED').length} / {participants.length} คน</p>
+                  </div>
+                  <div className="bg-white p-5 rounded-3xl border border-[#FFE8A3]">
+                    <p className="text-xs opacity-60 font-bold">สถานะการจับฉลาก</p>
+                    <p className="text-xl font-extrabold mt-1">{event.draw_status === 'COMPLETED' ? 'จับฉลากแล้ว ✨' : 'รอจับฉลาก'}</p>
+                  </div>
+                </div>
+
+                <div className="bg-white p-6 sm:p-8 rounded-3xl border border-[#F8C8DC]">
+                  <h2 className="text-xl font-extrabold mb-3">📜 กติกาการแลกของขวัญ</h2>
+                  <p className="whitespace-pre-line leading-relaxed opacity-90">{event.rules}</p>
+                </div>
+              </div>
+            )}
+
+            {/* REGISTER */}
+            {view === 'register' && (
+              <div className="max-w-xl mx-auto bg-white p-6 sm:p-8 rounded-3xl border-2 border-[#F8C8DC] shadow-lg space-y-5 animate-fadeIn">
+                <h2 className="text-2xl font-extrabold text-center">ลงทะเบียน & Wishlist ส่วนตัว</h2>
+                <div className="flex gap-2">
+                  <input value={token} onChange={e => setToken(e.target.value)} placeholder="วางรหัส Private Token ที่ได้รับจาก Admin..." className="flex-1 px-4 py-2.5 rounded-xl bg-[#FFF9F0] border text-sm" />
+                  <button onClick={() => verifyToken(token)} className="px-4 py-2.5 rounded-xl bg-[#51443F] text-white text-sm font-bold">ยืนยัน</button>
+                </div>
+
+                {verifiedUser && (
+                  <form onSubmit={saveWishlist} className="space-y-4 pt-4 border-t">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="text-xs font-bold">ชื่อเล่น *</label>
+                        <input required disabled={event.registration_status!=='OPEN'} value={wishForm.nickname} onChange={e=>setWishForm({...wishForm, nickname:e.target.value})} className="w-full px-3 py-2 rounded-xl bg-[#FFF9F0] border text-sm mt-1" />
+                      </div>
+                      <div>
+                        <label className="text-xs font-bold">ชื่อที่ใช้เรียก *</label>
+                        <input required disabled={event.registration_status!=='OPEN'} value={wishForm.display_name} onChange={e=>setWishForm({...wishForm, display_name:e.target.value})} className="w-full px-3 py-2 rounded-xl bg-[#FFF9F0] border text-sm mt-1" />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="text-xs font-bold">สิ่งที่อยากได้ (Wishlist) *</label>
+                      <textarea required rows={3} disabled={event.registration_status!=='OPEN'} value={wishForm.wishlist} onChange={e=>setWishForm({...wishForm, wishlist:e.target.value})} className="w-full px-3 py-2 rounded-xl bg-[#FFF9F0] border text-sm mt-1" />
+                    </div>
+                    <div>
+                      <label className="text-xs font-bold">สิ่งที่ไม่ต้องการ / แพ้</label>
+                      <input disabled={event.registration_status!=='OPEN'} value={wishForm.dislikes} onChange={e=>setWishForm({...wishForm, dislikes:e.target.value})} className="w-full px-3 py-2 rounded-xl bg-[#FFF9F0] border text-sm mt-1" />
+                    </div>
+                    <div>
+                      <label className="text-xs font-bold">ความชอบส่วนตัว / หมายเหตุ</label>
+                      <input disabled={event.registration_status!=='OPEN'} value={wishForm.preferences} onChange={e=>setWishForm({...wishForm, preferences:e.target.value})} className="w-full px-3 py-2 rounded-xl bg-[#FFF9F0] border text-sm mt-1" />
+                    </div>
+                    {event.registration_status === 'OPEN' && (
+                      <button type="submit" className="w-full py-3 rounded-2xl bg-[#51443F] text-white font-bold">บันทึกข้อมูล Wishlist</button>
+                    )}
+                  </form>
+                )}
+              </div>
+            )}
+
+            {/* REVEAL */}
+            {view === 'reveal' && (
+              <div className="max-w-xl mx-auto text-center space-y-6 animate-fadeIn">
+                {!boxOpened ? (
+                  <div className="bg-white p-8 rounded-3xl border-2 border-[#FFE8A3] shadow-xl space-y-5">
+                    <div className="text-6xl animate-bounce">🎁</div>
+                    <h2 className="text-2xl font-extrabold">เปิดซองความลับบัดดี้ 2027</h2>
+                    <input type="password" value={token} onChange={e=>setToken(e.target.value)} placeholder="ใส่รหัส Private Token ของคุณ..." className="w-full px-4 py-3 rounded-2xl bg-[#FFF9F0] border text-center" />
+                    <button onClick={openMyBuddy} className="w-full py-4 rounded-2xl bg-[#51443F] text-[#FFF9F0] font-extrabold text-lg shadow-lg">✨ เปิดดูบัดดี้ของฉัน</button>
+                  </div>
+                ) : revealResult && (
+                  <div className="bg-white rounded-3xl border-2 border-[#FFE8A3] shadow-2xl overflow-hidden text-left">
+                    <div className="bg-gradient-to-r from-[#F8C8DC] via-[#FFE8A3] to-[#CDEDE0] p-6 text-center">
+                      <p className="text-xs font-bold">คนที่คุณต้องซื้อของขวัญให้คือ...</p>
+                      <h2 className="text-3xl font-black text-[#D96B98] mt-2">🎁 {revealResult.receiver.display_name}</h2>
+                    </div>
+                    <div className="p-6 space-y-4">
+                      <div className="p-4 rounded-2xl bg-[#FFF9F0] border border-[#FFE8A3]">
+                        <p className="text-xs font-bold text-amber-800">💖 Wishlist สิ่งที่อยากได้:</p>
+                        <p className="font-semibold mt-1">{revealResult.receiver.wishlist}</p>
+                      </div>
+                      <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200">
+                        <p className="text-xs font-bold text-rose-800">🚫 สิ่งที่ไม่ต้องการ:</p>
+                        <p className="text-sm mt-1">{revealResult.receiver.dislikes || '-'}</p>
+                      </div>
+                      <div className="p-4 rounded-2xl bg-[#CDEDE0]/40">
+                        <p className="text-xs font-bold text-emerald-900">✨ ความชอบส่วนตัว:</p>
+                        <p className="text-sm mt-1">{revealResult.receiver.preferences || '-'}</p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* ADMIN */}
+            {view === 'admin' && (
+              <div className="space-y-6 animate-fadeIn">
+                {!isAdmin ? (
+                  <div className="max-w-md mx-auto bg-white p-8 rounded-3xl border border-[#CDEDE0] shadow-lg space-y-4">
+                    <h2 className="text-xl font-extrabold text-center">Admin Login (รหัส: 2027)</h2>
+                    <input type="password" value={adminPass} onChange={e=>setAdminPass(e.target.value)} placeholder="รหัสผ่าน Admin..." className="w-full px-4 py-2.5 rounded-xl bg-[#FFF9F0] border" />
+                    <button onClick={() => adminPass==='2027' ? setIsAdmin(true) : notify('รหัสผ่านไม่ถูกต้อง')} className="w-full py-3 rounded-xl bg-[#51443F] text-white font-bold">เข้าสู่ระบบ</button>
+                  </div>
+                ) : (
+                  <div className="space-y-6">
+                    <div className="bg-white p-6 rounded-3xl border border-[#F8C8DC] space-y-4">
+                      <div className="flex flex-wrap justify-between items-center gap-2">
+                        <h2 className="text-xl font-extrabold">จัดการสมาชิก ({participants.length} คน)</h2>
+                        <div className="flex gap-2">
+                          <button onClick={runDraw} disabled={event.draw_status==='COMPLETED'} className="px-4 py-2 rounded-xl bg-[#51443F] text-white text-xs font-bold disabled:opacity-40">🎲 เริ่มจับฉลาก</button>
+                          {event.draw_status==='COMPLETED' && (
+                            <button onClick={() => { setAssignments([]); setEvent(prev=>({...prev, draw_status:'PENDING', registration_status:'OPEN'})); notify('Reset ผลแล้ว'); }} className="px-4 py-2 rounded-xl bg-rose-500 text-white text-xs font-bold">Reset ผล</button>
+                          )}
+                        </div>
+                      </div>
+
+                      <form onSubmit={addMember} className="flex flex-wrap gap-2">
+                        <input required value={newNick} onChange={e=>setNewNick(e.target.value)} placeholder="ชื่อเล่น *" className="px-3 py-2 rounded-xl bg-[#FFF9F0] border text-sm" />
+                        <input value={newDisp} onChange={e=>setNewDisp(e.target.value)} placeholder="ชื่อเต็ม / ฉายา" className="px-3 py-2 rounded-xl bg-[#FFF9F0] border text-sm" />
+                        <button type="submit" className="px-4 py-2 rounded-xl bg-[#CDEDE0] font-bold text-sm">+ เพิ่มสมาชิก</button>
+                      </form>
+
+                      <div className="divide-y">
+                        {participants.map((p, i) => (
+                          <div key={p.id} className="py-3 flex flex-wrap items-center justify-between gap-2 text-sm">
+                            <div>
+                              <span className="font-bold">{i+1}. {p.display_name}</span>
+                              <span className={`ml-2 px-2 py-0.5 rounded-full text-xs font-bold ${p.registration_status==='REGISTERED'?'bg-[#CDEDE0]':'bg-[#FFE8A3]'}`}>
+                                {p.registration_status==='REGISTERED'?'ลงทะเบียนแล้ว':'รอกรอกข้อมูล'}
+                              </span>
+                            </div>
+                            <div className="flex gap-2">
+                              <button onClick={() => { navigator.clipboard?.writeText(`${window.location.origin}/?token=${plainTokens[p.id]}`); notify(`คัดลอกลิงก์ของ ${p.nickname} แล้ว`); }} className="px-3 py-1 rounded-lg bg-[#F8C8DC]/60 text-xs font-bold">คัดลอกลิงก์</button>
+                              <button onClick={() => { setToken(plainTokens[p.id]); verifyToken(plainTokens[p.id]); setView('register'); }} className="px-2.5 py-1 rounded-lg border text-xs">กรอกแทน</button>
+                              <button onClick={() => { setToken(plainTokens[p.id]); setBoxOpened(false); setView('reveal'); }} className="px-2.5 py-1 rounded-lg bg-[#FFE8A3] text-xs font-bold">เปิดบัดดี้</button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </main>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
