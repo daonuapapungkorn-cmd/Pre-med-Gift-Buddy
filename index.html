@@ -14,6 +14,8 @@
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
   <!-- Lucide Icons -->
   <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- Supabase JS Client -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <style>
     body { font-family: 'Prompt', sans-serif; background-color: #FFF9F0; color: #51443F; }
     @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
@@ -71,23 +73,88 @@
       name: 'Pre-med Gift Buddy 2027 ✨',
       description: 'ร่วมส่งต่อความสุขและรอยยิ้มในเทศกาลปีใหม่ 2027 กับกิจกรรมจับบัดดี้แลกของขวัญสุดพิเศษ!',
       event_date: '2027-01-05T18:30',
-      budget: 'เริ่มต้น70 บาท',
-      rules: '1. เก็บความลับสุดยอด ห้ามบอกใครเด็ดขาดว่าคุณจับได้ชื่อใคร\n2. เลือกซื้อของขวัญตาม Wishlist และงบประมาณที่กำหนด\n3. เขียนการ์ดอวยพรปีใหม่แนบมากับกล่องของขวัญ\n4. นำของขวัญมาแลกกันในวันจัดกิจกรรม!',
+      budget: '70 บาท',
+      rules: '1. เก็บความลับสุดยอด ห้ามบอกใครเด็ดขาดว่าคุณจับได้ชื่อใคร\n2. เลือกซื้อของขวัญตาม Wishlist และงบประมาณที่กำหนด\n3. เขียนการ์ดอวยพรปีใหม่พร้อมคำใบ้เล็กๆ แนบมากับกล่องของขวัญ\n4. นำของขวัญมาแลกกันในวันจัดกิจกรรม!',
       registration_status: 'OPEN',
       draw_status: 'PENDING',
     };
 
+    // เชื่อมต่อ Supabase Project ของคุณ (lzqlugufyvtilzuohzit)
+    const SUPABASE_URL = 'https://lzqlugufyvtilzuohzit.supabase.co';
+    const SUPABASE_ANON_KEY = (window.ENV && window.ENV.SUPABASE_ANON_KEY) || '';
+    const STORAGE_KEY = 'gift_buddy_2027_state_v1';
+
+    function loadPersistedState() {
+      try {
+        const raw = window.localStorage.getItem(STORAGE_KEY);
+        return raw ? JSON.parse(raw) : null;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function savePersistedState(stateObj) {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stateObj));
+      } catch (e) {
+        console.warn('Cannot save local state:', e);
+      }
+    }
+
     function App() {
+      const saved = useMemo(() => loadPersistedState(), []);
       const [view, setView] = useState('home');
       const [token, setToken] = useState('');
-      const [event, setEvent] = useState(INITIAL_EVENT);
-      const [participants, setParticipants] = useState([]);
-      const [tokens, setTokens] = useState([]);
-      const [plainTokens, setPlainTokens] = useState({});
-      const [assignments, setAssignments] = useState([]);
+      const [event, setEvent] = useState(saved?.event || INITIAL_EVENT);
+      const [participants, setParticipants] = useState(saved?.participants || []);
+      const [tokens, setTokens] = useState(saved?.tokens || []);
+      const [plainTokens, setPlainTokens] = useState(saved?.plainTokens || {});
+      const [assignments, setAssignments] = useState(saved?.assignments || []);
       const [isAdmin, setIsAdmin] = useState(false);
       const [adminPass, setAdminPass] = useState('');
       const [toast, setToast] = useState('');
+
+      const supabaseClient = useMemo(() => {
+        if (!window.supabase || !SUPABASE_ANON_KEY) return null;
+        try {
+          return window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+        } catch (e) {
+          return null;
+        }
+      }, []);
+
+      // บันทึกสถานะลง localStorage ทุกครั้งที่มีการเปลี่ยนแปลง เพื่อให้รีเว็บแล้วข้อมูลไม่หาย
+      useEffect(() => {
+        savePersistedState({ event, participants, tokens, plainTokens, assignments });
+      }, [event, participants, tokens, plainTokens, assignments]);
+
+      // โหลดข้อมูลล่าสุดจาก Supabase เมื่อเปิดเว็บ (ถ้าตั้งค่า ANON KEY แล้ว)
+      useEffect(() => {
+        if (!supabaseClient) return;
+        (async () => {
+          try {
+            const { data: evRows } = await supabaseClient
+              .from('events')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(1);
+            if (evRows && evRows.length > 0) {
+              setEvent((prev) => ({
+                ...prev,
+                id: evRows[0].id,
+                name: evRows[0].name || prev.name,
+                description: evRows[0].description || prev.description,
+                budget: evRows[0].budget || prev.budget,
+                rules: evRows[0].rules || prev.rules,
+                registration_status: evRows[0].registration_status || prev.registration_status,
+                draw_status: evRows[0].draw_status || prev.draw_status,
+              }));
+            }
+          } catch (e) {
+            console.warn('Supabase sync skipped:', e.message);
+          }
+        })();
+      }, [supabaseClient]);
 
       // Form states
       const [newNick, setNewNick] = useState('');
@@ -111,14 +178,42 @@
         const id = 'p-' + Date.now();
         const plain = generateSecureToken();
         const hash = await hashTokenSHA256(plain);
-        setParticipants(prev => [...prev, {
+        const newMember = {
           id, nickname: newNick.trim(), display_name: newDisp.trim() || newNick.trim(),
           wishlist: '', dislikes: '', preferences: '', notes: '', registration_status: 'PENDING'
-        }]);
-        setTokens(prev => [...prev, { participant_id: id, token_hash: hash, revoked_at: null }]);
+        };
+        const newTokRec = { participant_id: id, token_hash: hash, revoked_at: null };
+
+        setParticipants(prev => [...prev, newMember]);
+        setTokens(prev => [...prev, newTokRec]);
         setPlainTokens(prev => ({ ...prev, [id]: plain }));
         setNewNick(''); setNewDisp('');
-        notify('เพิ่มสมาชิกและสร้างลิงก์ส่วนตัวแล้ว!');
+
+        // บันทึกลง Supabase ด้วยถ้ามี client และ event เป็น UUID
+        if (supabaseClient && /^[0-9a-f-]{36}$/i.test(event.id)) {
+          try {
+            const { data: inserted } = await supabaseClient
+              .from('participants')
+              .insert([{
+                event_id: event.id,
+                nickname: newMember.nickname,
+                display_name: newMember.display_name,
+                registration_status: 'PENDING'
+              }])
+              .select()
+              .single();
+            if (inserted?.id) {
+              await supabaseClient.from('participant_tokens').insert([{
+                participant_id: inserted.id,
+                token_hash: hash
+              }]);
+            }
+          } catch (err) {
+            console.warn('Supabase insert fallback:', err.message);
+          }
+        }
+
+        notify('เพิ่มสมาชิกและบันทึกลิงก์ส่วนตัวเรียบร้อยแล้ว!');
       };
 
       const verifyToken = async (tok) => {
@@ -318,6 +413,20 @@
                           {event.draw_status==='COMPLETED' && (
                             <button onClick={() => { setAssignments([]); setEvent(prev=>({...prev, draw_status:'PENDING', registration_status:'OPEN'})); notify('Reset ผลแล้ว'); }} className="px-4 py-2 rounded-xl bg-rose-500 text-white text-xs font-bold">Reset ผล</button>
                           )}
+                          <button
+                            onClick={() => {
+                              window.localStorage.removeItem(STORAGE_KEY);
+                              setParticipants([]);
+                              setTokens([]);
+                              setPlainTokens({});
+                              setAssignments([]);
+                              setEvent(INITIAL_EVENT);
+                              notify('ล้างข้อมูลทั้งหมดเรียบร้อยแล้ว');
+                            }}
+                            className="px-3 py-2 rounded-xl border border-rose-300 text-rose-700 text-xs font-bold"
+                          >
+                            ล้างข้อมูลทั้งหมด
+                          </button>
                         </div>
                       </div>
 
