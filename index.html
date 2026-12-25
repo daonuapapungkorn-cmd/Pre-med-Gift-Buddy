@@ -43,8 +43,8 @@
     // ========================================================================
     // SUPABASE CONFIGURATION
     // ========================================================================
-    const SUPABASE_URL = 'https://mmwwsrqhxuodvipijkns.supabase.co';
-    const SUPABASE_ANON_KEY = 'sb_publishable_1PpTgvvk3tKvqZ2W7egnmQ_zb1q4X1z';
+    const SUPABASE_URL = (window.ENV && window.ENV.SUPABASE_URL) || 'https://mmwwsrqhxuodvipijkns.supabase.co';
+    const SUPABASE_ANON_KEY = (window.ENV && window.ENV.SUPABASE_ANON_KEY) || 'sb_publishable_1PpTgvvk3tKvqZ2W7egnmQ_zb1q4X1z';
 
     // ========================================================================
     // CRYPTOGRAPHIC TOKEN & DERANGEMENT HELPERS
@@ -63,6 +63,7 @@
     }
 
     function getSecureRandomInt(max) {
+      if (max <= 0) return 0;
       const range = 4294967296;
       const limit = range - (range % max);
       const array = new Uint32Array(1);
@@ -112,6 +113,21 @@
       return result;
     }
 
+    function copyTextFallback(text) {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      } catch (_err) {
+        // Ignore clipboard fallback errors in restricted contexts
+      }
+    }
+
     function App() {
       const supabase = useMemo(() => {
         if (!window.supabase || !SUPABASE_URL || !SUPABASE_ANON_KEY) return null;
@@ -153,20 +169,28 @@
       const [editingId, setEditingId] = useState(null);
       const [editNick, setEditNick] = useState('');
       const [editDisplay, setEditDisplay] = useState('');
+      const [expandedMemberId, setExpandedMemberId] = useState(null);
+      const [showAllMemberDetails, setShowAllMemberDetails] = useState(false);
       const [sessionPlainTokens, setSessionPlainTokens] = useState({});
       const [allAssignments, setAllAssignments] = useState([]);
       const [showAllAssignments, setShowAllAssignments] = useState(false);
-      const [withdrawalAlert, setWithdrawalAlert] = useState(null);
+      const [pendingWithdrawal, setPendingWithdrawal] = useState(null);
+      const [isBusy, setIsBusy] = useState(false);
 
       const notify = useCallback((msg) => {
         setToast(msg);
-        setTimeout(() => setToast((prev) => (prev === msg ? '' : prev)), 4000);
       }, []);
+
+      useEffect(() => {
+        if (!toast) return;
+        const timer = setTimeout(() => setToast(''), 3800);
+        return () => clearTimeout(timer);
+      }, [toast]);
 
       const checkAdminRole = useCallback(async (user) => {
         if (!supabase || !user) {
-          setAdminUser(null);
           setIsAdminVerified(false);
+          setAdminUser(null);
           return false;
         }
         try {
@@ -177,27 +201,24 @@
             .maybeSingle();
 
           if (error || !data) {
-            setAdminUser(user);
             setIsAdminVerified(false);
+            setAdminUser(user);
             return false;
           }
           setAdminUser(user);
           setIsAdminVerified(true);
           return true;
-        } catch (err) {
-          console.error(err);
-          setAdminUser(user);
+        } catch (_err) {
           setIsAdminVerified(false);
           return false;
         }
       }, [supabase]);
 
-      const loadPublicEventAndRoster = useCallback(async () => {
+      const loadPublicEventAndAdminData = useCallback(async (adminActive = false) => {
         if (!supabase) {
           setIsLoading(false);
           return;
         }
-        setIsLoading(true);
         try {
           const { data: ev, error: evErr } = await supabase
             .from('events')
@@ -207,454 +228,482 @@
             .maybeSingle();
 
           if (evErr) throw evErr;
-          setEventData(ev);
+          setEventData(ev || null);
 
-          if (ev) {
-            const { data: parts, error: pErr } = await supabase
+          if (adminActive && ev) {
+            const { data: members, error: memErr } = await supabase
               .from('participants')
-              .select('id, event_id, nickname, display_name, wishlist, dislikes, preferences, notes, registration_status, created_at')
+              .select('*')
               .eq('event_id', ev.id)
               .order('created_at', { ascending: true });
 
-            if (!pErr && parts) {
-              setParticipants(parts);
+            if (!memErr && Array.isArray(members)) {
+              setParticipants(members);
             }
           }
         } catch (err) {
-          console.error(err);
+          notify(`โหลดข้อมูลกิจกรรมไม่สำเร็จ: ${err.message || err}`);
         } finally {
           setIsLoading(false);
         }
-      }, [supabase]);
+      }, [supabase, notify]);
 
-      const loadAdminAssignments = useCallback(async (evId) => {
-        if (!supabase || !evId || !isAdminVerified) return;
+      const loadParticipantByToken = useCallback(async (plainToken, switchToWishlist = false) => {
+        if (!supabase || !plainToken) return;
         try {
-          const { data, error } = await supabase.rpc('admin_get_all_assignments', { p_event_id: evId });
-          if (!error && Array.isArray(data)) {
-            setAllAssignments(data);
+          const tokenHash = await hashTokenSHA256(plainToken);
+          const { data, error } = await supabase.rpc('get_participant_by_token', {
+            p_token_hash: tokenHash
+          });
+          if (error) throw error;
+          if (!data || !data.ok) {
+            setVerifiedParticipant(null);
+            notify(data?.error || 'ลิงก์ส่วนตัวไม่ถูกต้อง');
+            return;
           }
+          setEventData(data.event);
+          setVerifiedParticipant(data.participant);
+          setWishlistForm({
+            nickname: data.participant.nickname || '',
+            display_name: data.participant.display_name || '',
+            wishlist: data.participant.wishlist || '',
+            dislikes: data.participant.dislikes || '',
+            preferences: data.participant.preferences || '',
+            notes: data.participant.notes || ''
+          });
+          setTokenInput(plainToken);
+          if (switchToWishlist) setView('wishlist');
         } catch (err) {
-          console.error(err);
+          notify(`ตรวจสอบลิงก์ไม่สำเร็จ: ${err.message || err}`);
         }
-      }, [supabase, isAdminVerified]);
-
-      const verifyParticipantToken = useCallback(async (rawToken) => {
-        if (!supabase) {
-          notify('ยังไม่ได้ตั้งค่า SUPABASE_ANON_KEY');
-          return null;
-        }
-        const cleanToken = rawToken.includes('token=')
-          ? decodeURIComponent(rawToken.split('token=')[1].split('&')[0]).trim()
-          : rawToken.trim();
-
-        if (!cleanToken) {
-          notify('กรุณากรอกลิงก์ส่วนตัวหรือ Token');
-          return null;
-        }
-
-        setTokenInput(cleanToken);
-        const tokenHash = await hashTokenSHA256(cleanToken);
-        const { data, error } = await supabase.rpc('get_participant_by_token', { p_token_hash: tokenHash });
-
-        if (error || !data || !data.ok) {
-          setVerifiedParticipant(null);
-          notify(data?.error || error?.message || 'ลิงก์ส่วนตัวไม่ถูกต้อง');
-          return null;
-        }
-
-        setVerifiedParticipant(data.participant);
-        if (data.event) setEventData(data.event);
-        setWishlistForm({
-          nickname: data.participant.nickname || '',
-          display_name: data.participant.display_name || '',
-          wishlist: data.participant.wishlist || '',
-          dislikes: data.participant.dislikes || '',
-          preferences: data.participant.preferences || '',
-          notes: data.participant.notes || ''
-        });
-        return { participant: data.participant, event: data.event, tokenHash };
       }, [supabase, notify]);
 
       useEffect(() => {
-        if (!supabase) {
-          setIsLoading(false);
-          return;
-        }
-
         let mounted = true;
-        (async () => {
-          const { data: { session } } = await supabase.auth.getSession();
-          if (mounted) {
-            await checkAdminRole(session?.user || null);
-            await loadPublicEventAndRoster();
-          }
-
+        const initApp = async () => {
           const params = new URLSearchParams(window.location.search);
           const urlToken = params.get('token');
-          if (urlToken && mounted) {
-            setView('register');
-            await verifyParticipantToken(urlToken);
+
+          let adminOk = false;
+          if (supabase) {
+            const { data: sessionData } = await supabase.auth.getSession();
+            const currentUser = sessionData?.session?.user || null;
+            if (currentUser && mounted) {
+              adminOk = await checkAdminRole(currentUser);
+            }
           }
-        })();
+
+          if (mounted) {
+            await loadPublicEventAndAdminData(adminOk);
+          }
+
+          if (urlToken && mounted) {
+            await loadParticipantByToken(urlToken, true);
+          }
+        };
+
+        initApp();
+
+        if (!supabase) return () => { mounted = false; };
 
         const { data: authListener } = supabase.auth.onAuthStateChange(async (_event, session) => {
-          if (mounted) {
-            await checkAdminRole(session?.user || null);
-            await loadPublicEventAndRoster();
-          }
+          if (!mounted) return;
+          const user = session?.user || null;
+          const adminOk = await checkAdminRole(user);
+          await loadPublicEventAndAdminData(adminOk);
         });
 
         return () => {
           mounted = false;
           authListener?.subscription?.unsubscribe();
         };
-      }, [supabase, checkAdminRole, loadPublicEventAndRoster, verifyParticipantToken]);
+      }, [supabase, checkAdminRole, loadPublicEventAndAdminData, loadParticipantByToken]);
 
-      useEffect(() => {
-        if (isAdminVerified && eventData?.id) {
-          loadAdminAssignments(eventData.id);
-        }
-      }, [isAdminVerified, eventData?.id, eventData?.draw_status, loadAdminAssignments]);
-
-      // ======================================================================
-      // PARTICIPANT ACTIONS
-      // ======================================================================
-      const handleSaveWishlist = async (e) => {
+      const handleAdminLogin = async (e) => {
         e.preventDefault();
-        if (!supabase || !tokenInput) return;
-        if (!wishlistForm.wishlist.trim()) {
-          notify('กรุณากรอก Wishlist ก่อนบันทึก');
-          return;
-        }
-
-        const tokenHash = await hashTokenSHA256(tokenInput);
-        const { data, error } = await supabase.rpc('save_participant_wishlist', {
-          p_token_hash: tokenHash,
-          p_nickname: wishlistForm.nickname,
-          p_display_name: wishlistForm.display_name,
-          p_wishlist: wishlistForm.wishlist,
-          p_dislikes: wishlistForm.dislikes,
-          p_preferences: wishlistForm.preferences,
-          p_notes: wishlistForm.notes
-        });
-
-        if (error || !data?.ok) {
-          notify(data?.error || error?.message || 'บันทึกข้อมูลไม่สำเร็จ');
-          return;
-        }
-
-        setVerifiedParticipant(data.participant);
-        notify('บันทึก Wishlist เรียบร้อยแล้ว แก้ไขได้จนกว่าจะจับฉลาก');
-        await loadPublicEventAndRoster();
-      };
-
-      const handleRevealBuddy = async () => {
-        if (!supabase || !tokenInput) {
-          setBuddyError('กรุณากรอกลิงก์ส่วนตัวหรือ Token ก่อน');
-          return;
-        }
-        setBuddyError('');
-        const tokenHash = await hashTokenSHA256(tokenInput);
-        const { data, error } = await supabase.rpc('get_my_buddy_by_token', { p_token_hash: tokenHash });
-
-        if (error || !data?.ok) {
-          setBuddyResult(null);
-          setBoxOpened(false);
-          setBuddyError(data?.error || error?.message || 'ยังไม่สามารถเปิดดูผลได้');
-          return;
-        }
-
-        setBuddyResult(data);
-        setBoxOpened(true);
-      };
-
-      // ======================================================================
-      // ADMIN ACTIONS
-      // ======================================================================
-      const handleAdminSignIn = async (e) => {
-        e.preventDefault();
-        if (!supabase) {
-          notify('กรุณาตั้งค่า SUPABASE_ANON_KEY ก่อน');
-          return;
-        }
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email: loginEmail.trim(),
-          password: loginPassword
-        });
-        if (error) {
-          notify(`เข้าสู่ระบบไม่สำเร็จ: ${error.message}`);
-          return;
-        }
-        const ok = await checkAdminRole(data.user);
-        if (!ok) {
-          notify('บัญชีนี้ยังไม่ได้รับสิทธิ์ Admin ในตาราง admins');
-        } else {
+        if (!supabase || isBusy) return;
+        setIsBusy(true);
+        try {
+          const { data, error } = await supabase.auth.signInWithPassword({
+            email: loginEmail.trim(),
+            password: loginPassword
+          });
+          if (error) throw error;
+          const ok = await checkAdminRole(data.user);
+          if (!ok) {
+            notify('บัญชีนี้ล็อกอินได้ แต่ยังไม่ได้รับสิทธิ์ Admin ในตาราง public.admins');
+            return;
+          }
+          await loadPublicEventAndAdminData(true);
           setLoginPassword('');
           notify('เข้าสู่ระบบ Admin สำเร็จ');
-          await loadPublicEventAndRoster();
+        } catch (err) {
+          notify(`เข้าสู่ระบบไม่สำเร็จ: ${err.message || err}`);
+        } finally {
+          setIsBusy(false);
         }
       };
 
-      const handleAdminSignOut = async () => {
+      const handleAdminLogout = async () => {
         if (!supabase) return;
         await supabase.auth.signOut();
         setIsAdminVerified(false);
+        setAdminUser(null);
+        setParticipants([]);
+        setAllAssignments([]);
         setShowAllAssignments(false);
+        setExpandedMemberId(null);
+        setShowAllMemberDetails(false);
         notify('ออกจากระบบ Admin แล้ว');
+      };
+
+      const handleSaveWishlist = async (e) => {
+        e.preventDefault();
+        if (!supabase || !tokenInput || isBusy) return;
+        setIsBusy(true);
+        try {
+          const tokenHash = await hashTokenSHA256(tokenInput);
+          const { data, error } = await supabase.rpc('save_participant_wishlist', {
+            p_token_hash: tokenHash,
+            p_nickname: wishlistForm.nickname,
+            p_display_name: wishlistForm.display_name,
+            p_wishlist: wishlistForm.wishlist,
+            p_dislikes: wishlistForm.dislikes,
+            p_preferences: wishlistForm.preferences,
+            p_notes: wishlistForm.notes
+          });
+          if (error) throw error;
+          if (!data?.ok) {
+            notify(data?.error || 'บันทึก Wishlist ไม่สำเร็จ');
+            return;
+          }
+          setVerifiedParticipant(data.participant);
+          notify('บันทึก Wishlist ของคุณเรียบร้อยแล้ว');
+        } catch (err) {
+          notify(`บันทึกไม่สำเร็จ: ${err.message || err}`);
+        } finally {
+          setIsBusy(false);
+        }
+      };
+
+      const handleRevealBuddy = async () => {
+        if (!supabase || !tokenInput || isBusy) return;
+        setIsBusy(true);
+        setBuddyError('');
+        try {
+          const tokenHash = await hashTokenSHA256(tokenInput);
+          const { data, error } = await supabase.rpc('get_my_buddy_by_token', {
+            p_token_hash: tokenHash
+          });
+          if (error) throw error;
+          if (!data?.ok) {
+            setBuddyError(data?.error || 'ยังไม่สามารถเปิดดูผลได้');
+            setBuddyResult(null);
+            return;
+          }
+          setBuddyResult(data);
+          setBoxOpened(true);
+        } catch (err) {
+          setBuddyError(err.message || 'เปิดดูผลไม่สำเร็จ');
+        } finally {
+          setIsBusy(false);
+        }
       };
 
       const handleAddMember = async (e) => {
         e.preventDefault();
-        if (!supabase || !eventData || !newNickname.trim()) return;
-        if (eventData.draw_status === 'COMPLETED') {
-          notify('จับฉลากแล้ว ไม่สามารถเพิ่มรายชื่อได้');
-          return;
+        if (!supabase || !eventData || !newNickname.trim() || isBusy) return;
+        setIsBusy(true);
+        try {
+          const plainToken = generateSecureToken();
+          const tokenHash = await hashTokenSHA256(plainToken);
+          const { data, error } = await supabase.rpc('admin_add_participant', {
+            p_event_id: eventData.id,
+            p_nickname: newNickname.trim(),
+            p_display_name: newDisplayName.trim() || newNickname.trim(),
+            p_token_hash: tokenHash
+          });
+          if (error) throw error;
+          if (!data?.ok) {
+            notify(data?.error || 'เพิ่มสมาชิกไม่สำเร็จ');
+            return;
+          }
+          const createdId = data.participant?.id;
+          if (createdId) {
+            setSessionPlainTokens((prev) => ({ ...prev, [createdId]: plainToken }));
+          }
+          setNewNickname('');
+          setNewDisplayName('');
+          await loadPublicEventAndAdminData(true);
+          notify(`เพิ่ม "${data.participant?.display_name}" และสร้างลิงก์ส่วนตัวแล้ว`);
+        } catch (err) {
+          notify(`เพิ่มสมาชิกไม่สำเร็จ: ${err.message || err}`);
+        } finally {
+          setIsBusy(false);
         }
-
-        const plainToken = generateSecureToken();
-        const tokenHash = await hashTokenSHA256(plainToken);
-
-        const { data, error } = await supabase.rpc('admin_add_participant', {
-          p_event_id: eventData.id,
-          p_nickname: newNickname.trim(),
-          p_display_name: (newDisplayName.trim() || newNickname.trim()),
-          p_token_hash: tokenHash
-        });
-
-        if (error || !data?.ok) {
-          notify(data?.error || error?.message || 'เพิ่มสมาชิกไม่สำเร็จ');
-          return;
-        }
-
-        const added = data.participant;
-        setSessionPlainTokens((prev) => ({ ...prev, [added.id]: plainToken }));
-        setNewNickname('');
-        setNewDisplayName('');
-        notify(`เพิ่ม "${added.display_name}" แล้ว กรุณาคัดลอกลิงก์ส่วนตัวส่งให้ทันที`);
-        await loadPublicEventAndRoster();
-      };
-
-      const handleUpdateMember = async (memberId) => {
-        if (!supabase || !editNick.trim()) return;
-        const { error } = await supabase
-          .from('participants')
-          .update({
-            nickname: editNick.trim(),
-            display_name: (editDisplay.trim() || editNick.trim()),
-            updated_at: new Date().toISOString()
-          })
-          .eq('id', memberId);
-
-        if (error) {
-          notify(`แก้ไขรายชื่อไม่สำเร็จ: ${error.message}`);
-          return;
-        }
-        setEditingId(null);
-        notify('แก้ไขรายชื่อเรียบร้อยแล้ว');
-        await loadPublicEventAndRoster();
       };
 
       const handleRotateMemberLink = async (member) => {
-        if (!supabase) return;
-        const plainToken = generateSecureToken();
-        const tokenHash = await hashTokenSHA256(plainToken);
-
-        const { data, error } = await supabase.rpc('admin_rotate_participant_token', {
-          p_participant_id: member.id,
-          p_new_token_hash: tokenHash
-        });
-
-        if (error || !data?.ok) {
-          notify(data?.error || error?.message || 'สร้างลิงก์ใหม่ไม่สำเร็จ');
-          return;
+        if (!supabase || isBusy) return;
+        setIsBusy(true);
+        try {
+          const plainToken = generateSecureToken();
+          const tokenHash = await hashTokenSHA256(plainToken);
+          const { data, error } = await supabase.rpc('admin_rotate_participant_token', {
+            p_participant_id: member.id,
+            p_new_token_hash: tokenHash
+          });
+          if (error) throw error;
+          if (!data?.ok) {
+            notify(data?.error || 'สร้างลิงก์ใหม่ไม่สำเร็จ');
+            return;
+          }
+          setSessionPlainTokens((prev) => ({ ...prev, [member.id]: plainToken }));
+          notify(`สร้างลิงก์ส่วนตัวใหม่ให้ ${member.nickname} แล้ว`);
+        } catch (err) {
+          notify(`สร้างลิงก์ใหม่ไม่สำเร็จ: ${err.message || err}`);
+        } finally {
+          setIsBusy(false);
         }
+      };
 
-        setSessionPlainTokens((prev) => ({ ...prev, [member.id]: plainToken }));
-        notify(`สร้างลิงก์ใหม่ให้ ${member.nickname} แล้ว`);
+      const handleUpdateMember = async (memberId) => {
+        if (!supabase || !editNick.trim() || isBusy) return;
+        setIsBusy(true);
+        try {
+          const { error } = await supabase
+            .from('participants')
+            .update({
+              nickname: editNick.trim(),
+              display_name: editDisplay.trim() || editNick.trim(),
+              updated_at: new Date().toISOString()
+            })
+            .eq('id', memberId);
+          if (error) throw error;
+          setEditingId(null);
+          await loadPublicEventAndAdminData(true);
+          notify('อัปเดตชื่อสมาชิกเรียบร้อยแล้ว');
+        } catch (err) {
+          notify(`อัปเดตไม่สำเร็จ: ${err.message || err}`);
+        } finally {
+          setIsBusy(false);
+        }
       };
 
       const handleDeleteMember = async (member, allowAfterDraw = false) => {
-        if (!supabase || !eventData) return;
-
-        if (eventData.draw_status === 'COMPLETED' && !allowAfterDraw) {
-          setWithdrawalAlert((prev) => prev || null);
-        }
-
-        const { data, error } = await supabase.rpc('admin_remove_participant', {
-          p_participant_id: member.id,
-          p_allow_after_draw: eventData.draw_status === 'COMPLETED'
-        });
-
-        if (error || !data?.ok) {
-          notify(data?.error || error?.message || 'ลบสมาชิกไม่สำเร็จ');
-          return;
-        }
-
-        await loadPublicEventAndRoster();
-        await loadAdminAssignments(eventData.id);
-
-        if (data.was_drawn && Array.isArray(data.affected_givers) && data.affected_givers.length > 0) {
-          setWithdrawalAlert({
-            removedName: member.display_name,
-            affectedGiverIds: data.affected_givers
-          });
-          notify(`ลบ ${member.display_name} แล้ว กรุณากดจัดคู่ใหม่ให้ผู้ที่ได้รับผลกระทบ`);
-        } else {
-          notify(`ลบ ${member.display_name} เรียบร้อยแล้ว`);
-        }
-      };
-
-      const handleReassignAffected = async () => {
-        if (!supabase || !eventData || !withdrawalAlert) return;
+        if (!supabase || !eventData || isBusy) return;
+        setIsBusy(true);
         try {
-          const { data: currentAssigns } = await supabase.rpc('admin_get_all_assignments', { p_event_id: eventData.id });
-          const assignsList = Array.isArray(currentAssigns) ? currentAssigns : [];
-
-          const remainingParts = participants.filter(
-            (p) => !withdrawalAlert.affectedGiverIds.includes(p.id)
-          );
-          const alreadyAssignedReceivers = new Set(assignsList.map((a) => a.receiver_id));
-          const availableReceivers = remainingParts
-            .map((p) => p.id)
-            .filter((id) => !alreadyAssignedReceivers.has(id));
-
-          const pool = availableReceivers.length >= withdrawalAlert.affectedGiverIds.length
-            ? availableReceivers
-            : remainingParts.map((p) => p.id);
-
-          const pairs = generateSubsetReassignments(withdrawalAlert.affectedGiverIds, pool);
-          const { data, error } = await supabase.rpc('admin_reassign_withdrawn_pairs', {
-            p_event_id: eventData.id,
-            p_pairs: pairs
+          const { data, error } = await supabase.rpc('admin_remove_participant', {
+            p_participant_id: member.id,
+            p_allow_after_draw: allowAfterDraw
           });
-
-          if (error || !data?.ok) {
-            notify(data?.error || error?.message || 'จัดคู่ใหม่ไม่สำเร็จ');
+          if (error) throw error;
+          if (!data?.ok) {
+            if (data?.requires_special_override) {
+              setPendingWithdrawal({
+                member,
+                message: data.error
+              });
+            } else {
+              notify(data?.error || 'ลบสมาชิกไม่สำเร็จ');
+            }
             return;
           }
 
-          setWithdrawalAlert(null);
-          await loadAdminAssignments(eventData.id);
-          notify('จัดคู่ใหม่ให้ผู้ที่ได้รับผลกระทบเรียบร้อยแล้ว');
+          setPendingWithdrawal(null);
+          await loadPublicEventAndAdminData(true);
+
+          const affectedGivers = Array.isArray(data.affected_givers) ? data.affected_givers : [];
+          if (data.was_drawn && affectedGivers.length > 0) {
+            const { data: latestMembers } = await supabase
+              .from('participants')
+              .select('id')
+              .eq('event_id', eventData.id);
+
+            const remainingIds = (latestMembers || []).map((m) => m.id);
+            const reassigned = generateSubsetReassignments(affectedGivers, remainingIds);
+
+            if (reassigned.length > 0) {
+              const { error: reassignErr } = await supabase.rpc('admin_reassign_withdrawn_pairs', {
+                p_event_id: eventData.id,
+                p_pairs: reassigned
+              });
+              if (reassignErr) throw reassignErr;
+            }
+            notify(`ลบ ${member.nickname} และจัดคู่ใหม่เฉพาะผู้ที่ได้รับผลกระทบเรียบร้อยแล้ว`);
+          } else {
+            notify(`ลบ ${member.nickname} ออกจากระบบแล้ว`);
+          }
         } catch (err) {
-          notify(err.message || 'เกิดข้อผิดพลาดในการจัดคู่ใหม่');
+          notify(`ลบสมาชิกไม่สำเร็จ: ${err.message || err}`);
+        } finally {
+          setIsBusy(false);
         }
       };
 
       const handleCommitDraw = async () => {
-        if (!supabase || !eventData) return;
-
-        if (eventData.draw_status === 'COMPLETED') {
-          notify('จับฉลากและล็อกผลถาวรไปแล้ว ไม่สามารถจับซ้ำได้');
-          return;
-        }
-
-        if (participants.length < 3) {
-          notify('ต้องมีสมาชิกอย่างน้อย 3 คนขึ้นไป');
-          return;
-        }
-
-        const incomplete = participants.filter(
-          (p) =>
-            p.registration_status !== 'REGISTERED' ||
-            !p.wishlist ||
-            !p.wishlist.trim() ||
-            !p.nickname ||
-            !p.nickname.trim()
-        );
-
-        if (incomplete.length > 0) {
-          const names = incomplete.map((p) => p.nickname).join(', ');
-          notify(`ห้ามจับฉลาก! ยังมีสมาชิกกรอกข้อมูล/Wishlist ไม่ครบ ${incomplete.length} คน: ${names}`);
-          return;
-        }
-
+        if (!supabase || !eventData || isBusy) return;
+        setIsBusy(true);
         try {
-          const pairs = generateSecureDerangement(participants.map((p) => p.id));
+          const ids = participants.map((p) => p.id);
+          const pairs = generateSecureDerangement(ids);
           const { data, error } = await supabase.rpc('commit_secret_santa_draw', {
             p_event_id: eventData.id,
             p_pairs: pairs
           });
-
-          if (error || !data?.ok) {
-            notify(data?.error || error?.message || 'จับฉลากไม่สำเร็จ');
+          if (error) throw error;
+          if (!data?.ok) {
+            notify(data?.error || 'จับฉลากไม่สำเร็จ');
             return;
           }
-
-          notify(`จับฉลากสำเร็จและล็อกผลถาวรแล้ว (${data.matched_count} คู่)`);
-          await loadPublicEventAndRoster();
-          await loadAdminAssignments(eventData.id);
+          await loadPublicEventAndAdminData(true);
+          notify(`จับฉลากและล็อกผลถาวรครบ ${data.matched_count} คู่แล้ว!`);
         } catch (err) {
-          notify(err.message || 'เกิดข้อผิดพลาดระหว่างจับฉลาก');
+          notify(`จับฉลากไม่สำเร็จ: ${err.message || err}`);
+        } finally {
+          setIsBusy(false);
         }
       };
 
       const handleToggleReveal = async (enabled) => {
-        if (!supabase || !eventData) return;
-        const { data, error } = await supabase.rpc('admin_set_reveal_enabled', {
-          p_event_id: eventData.id,
-          p_enabled: enabled
-        });
-        if (error || !data?.ok) {
-          notify(data?.error || error?.message || 'เปลี่ยนสถานะการเปิดเผยผลไม่สำเร็จ');
-          return;
+        if (!supabase || !eventData || isBusy) return;
+        setIsBusy(true);
+        try {
+          const { data, error } = await supabase.rpc('admin_set_reveal_enabled', {
+            p_event_id: eventData.id,
+            p_enabled: enabled
+          });
+          if (error) throw error;
+          if (!data?.ok) {
+            notify(data?.error || 'เปลี่ยนสถานะการเปิดเผยผลไม่สำเร็จ');
+            return;
+          }
+          await loadPublicEventAndAdminData(true);
+          notify(enabled ? 'เปิดเผยผลให้สมาชิกดูแล้ว' : 'ปิดการเปิดเผยผลชั่วคราวแล้ว');
+        } catch (err) {
+          notify(`เปลี่ยนสถานะไม่สำเร็จ: ${err.message || err}`);
+        } finally {
+          setIsBusy(false);
         }
-        notify(enabled ? 'เปิดให้สมาชิกดูผลจับฉลากแล้ว' : 'ปิดการเปิดเผยผลชั่วคราวแล้ว');
-        await loadPublicEventAndRoster();
       };
 
-      const registeredCount = participants.filter(
-        (p) => p.registration_status === 'REGISTERED' && p.wishlist && p.wishlist.trim()
-      ).length;
-      const allReadyToDraw = participants.length >= 3 && registeredCount === participants.length;
+      const handleLoadAllAssignments = async () => {
+        if (!supabase || !eventData || isBusy) return;
+        setIsBusy(true);
+        try {
+          const { data, error } = await supabase.rpc('admin_get_all_assignments', {
+            p_event_id: eventData.id
+          });
+          if (error) throw error;
+          setAllAssignments(Array.isArray(data) ? data : []);
+          setShowAllAssignments(true);
+        } catch (err) {
+          notify(`โหลดผลจับฉลากทั้งหมดไม่สำเร็จ: ${err.message || err}`);
+        } finally {
+          setIsBusy(false);
+        }
+      };
+
+      const incompleteMembers = useMemo(() => {
+        return participants.filter(
+          (p) => p.registration_status !== 'REGISTERED' || !p.wishlist || !p.wishlist.trim()
+        );
+      }, [participants]);
+
+      const canDrawNow =
+        eventData?.draw_status !== 'COMPLETED' &&
+        participants.length >= 3 &&
+        incompleteMembers.length === 0;
 
       return (
-        <div className="min-h-screen flex flex-col">
+        <div className="min-h-screen flex flex-col bg-[#FFF9F0] text-[#51443F]">
           {toast && (
-            <div className="fixed bottom-4 right-4 z-50 max-w-sm px-4 py-3 rounded-2xl bg-[#51443F] text-[#FFF9F0] text-xs sm:text-sm font-semibold shadow-xl">
+            <div className="fixed top-4 right-4 z-50 max-w-sm rounded-2xl bg-[#51443F] text-[#FFF9F0] px-4 py-3 text-sm font-semibold shadow-xl animate-fadeIn">
               {toast}
             </div>
           )}
 
-          <header className="bg-white/85 backdrop-blur-md border-b border-[#F8C8DC]/70 sticky top-0 z-30 shadow-xs">
-            <div className="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between gap-2">
+          {pendingWithdrawal && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
+              <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border-2 border-amber-300">
+                <h3 className="text-lg font-extrabold text-amber-900">แจ้งเตือนกรณีพิเศษ: ลบสมาชิกหลังจับฉลาก</h3>
+                <p className="text-sm text-[#51443F]/85 leading-relaxed">
+                  {pendingWithdrawal.message}
+                  <br />
+                  ระบบจะลบ <strong>{pendingWithdrawal.member.display_name}</strong> และสุ่มจัดคู่ใหม่เฉพาะผู้ให้ที่ได้รับผลกระทบ โดยไม่กระทบคู่ของสมาชิกคนอื่น
+                </p>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setPendingWithdrawal(null)}
+                    className="px-4 py-2 rounded-xl border text-xs font-bold cursor-pointer"
+                  >
+                    ยกเลิก
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteMember(pendingWithdrawal.member, true)}
+                    className="px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-bold cursor-pointer"
+                  >
+                    ยืนยันลบและจัดคู่เฉพาะผู้ที่ได้รับผลกระทบ
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <header className="sticky top-0 z-30 glass-card border-b border-[#F8C8DC]/60">
+            <div className="max-w-5xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-2">
               <button
+                type="button"
                 onClick={() => setView('home')}
-                className="flex items-center gap-2.5 font-extrabold text-base sm:text-lg text-[#51443F] cursor-pointer group"
+                className="flex items-center gap-2.5 text-left cursor-pointer"
               >
-                <span className="w-9 h-9 rounded-2xl bg-gradient-to-br from-[#F8C8DC] via-[#FFE8A3] to-[#CDEDE0] flex items-center justify-center shadow-sm group-hover:scale-105 transition">
+                <span className="w-10 h-10 rounded-2xl bg-gradient-to-br from-[#F8C8DC] to-[#FFE8A3] flex items-center justify-center text-xl shadow-sm">
                   🎁
                 </span>
-                <span>{eventData?.name || 'Gift Buddy 2027'}</span>
+                <div>
+                  <div className="font-extrabold text-base leading-tight">
+                    {eventData?.name || 'Gift Buddy 2027'}
+                  </div>
+                  <div className="text-[11px] text-[#51443F]/65">Secret Santa Wonderland</div>
+                </div>
               </button>
-              <div className="flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-bold">
+
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
-                  onClick={() => setView('register')}
-                  className={`px-3 sm:px-3.5 py-2 rounded-2xl transition cursor-pointer ${
-                    view === 'register'
-                      ? 'bg-[#F8C8DC] text-[#51443F] shadow-xs'
-                      : 'bg-[#F8C8DC]/45 hover:bg-[#F8C8DC]/80 text-[#51443F]'
+                  type="button"
+                  onClick={() => setView('home')}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                    view === 'home' ? 'bg-[#51443F] text-[#FFF9F0]' : 'bg-white/80 hover:bg-[#F8C8DC]/40'
                   }`}
                 >
-                  ✨ กรอก Wishlist
+                  หน้าแรก
                 </button>
                 <button
-                  onClick={() => setView('reveal')}
-                  className={`px-3 sm:px-3.5 py-2 rounded-2xl transition cursor-pointer ${
-                    view === 'reveal'
-                      ? 'bg-[#FFE8A3] text-[#51443F] shadow-xs'
-                      : 'bg-[#FFE8A3]/60 hover:bg-[#FFE8A3] text-[#51443F]'
+                  type="button"
+                  onClick={() => setView('wishlist')}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                    view === 'wishlist' ? 'bg-[#F8C8DC] text-[#51443F]' : 'bg-white/80 hover:bg-[#F8C8DC]/40'
                   }`}
                 >
-                  🎀 ดูผลบัดดี้
+                  กรอก Wishlist
                 </button>
                 <button
+                  type="button"
+                  onClick={() => setView('buddy')}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                    view === 'buddy' ? 'bg-[#FFE8A3] text-[#51443F]' : 'bg-white/80 hover:bg-[#FFE8A3]/50'
+                  }`}
+                >
+                  ดูผลบัดดี้
+                </button>
+                <button
+                  type="button"
                   onClick={() => setView('admin')}
-                  className={`px-3 sm:px-3.5 py-2 rounded-2xl transition cursor-pointer ${
-                    view === 'admin'
-                      ? 'bg-[#51443F] text-[#FFF9F0] shadow-xs'
-                      : 'bg-[#CDEDE0]/80 hover:bg-[#CDEDE0] text-[#51443F]'
+                  className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                    view === 'admin' ? 'bg-[#CDEDE0] text-[#51443F]' : 'bg-white/80 hover:bg-[#CDEDE0]/50'
                   }`}
                 >
                   🛡️ Admin
@@ -663,155 +712,207 @@
             </div>
           </header>
 
-          <main className="flex-1 max-w-5xl w-full mx-auto px-4 py-8 relative">
-            <div className="pointer-events-none fixed -top-24 -left-24 w-80 h-80 rounded-full bg-[#F8C8DC]/35 blur-3xl -z-10" />
-            <div className="pointer-events-none fixed top-1/3 -right-24 w-80 h-80 rounded-full bg-[#CDEDE0]/45 blur-3xl -z-10" />
-            <div className="pointer-events-none fixed -bottom-24 left-1/3 w-96 h-96 rounded-full bg-[#FFE8A3]/40 blur-3xl -z-10" />
-
+          <main className="flex-1 max-w-5xl w-full mx-auto px-4 py-8">
             {isLoading ? (
-              <div className="py-16 text-center text-sm font-bold text-[#51443F]/70">
-                กำลังโหลดข้อมูลจาก Supabase...
+              <div className="text-center py-20 text-sm font-semibold text-[#51443F]/70">
+                กำลังเชื่อมต่อระบบ...
               </div>
             ) : (
               <>
                 {view === 'home' && (
-                  <div className="glass-card rounded-[2rem] p-6 sm:p-10 border-2 border-white shadow-xl space-y-6 animate-fadeIn relative overflow-hidden">
-                    <div className="hidden sm:flex items-center justify-center w-24 h-24 rounded-3xl bg-gradient-to-br from-[#FFE8A3] to-[#F8C8DC] text-4xl shadow-md animate-floatSlow absolute top-8 right-8">
-                      🎄
-                    </div>
-
-                    <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-white border border-[#F8C8DC] text-xs font-extrabold text-[#D96B98] shadow-2xs">
-                      <span>NEW YEAR 2027 CLASSROOM GIFT EXCHANGE</span>
-                    </div>
-
-                    <div className="flex flex-wrap gap-2">
-                      <span className="px-3.5 py-1.5 rounded-full bg-[#FFE8A3] text-xs font-extrabold shadow-2xs">
-                        💰 งบประมาณ: {eventData?.budget || '70 บาท'}
+                  <div className="space-y-6 animate-fadeIn">
+                    <section className="rounded-[2rem] bg-gradient-to-br from-[#F8C8DC]/65 via-white to-[#FFE8A3]/65 p-6 sm:p-10 border-2 border-white shadow-lg">
+                      <span className="inline-block px-3.5 py-1 rounded-full bg-white text-xs font-bold text-[#D96B98] mb-3">
+                        ✨ SECRET SANTA 2027
                       </span>
-                      <span className="px-3.5 py-1.5 rounded-full bg-[#CDEDE0] text-xs font-extrabold shadow-2xs">
-                        {eventData?.draw_status === 'COMPLETED' ? '🔒 จับฉลากแล้ว (ล็อกผล)' : '⏳ รอจับฉลาก'}
-                      </span>
-                      <span className="px-3.5 py-1.5 rounded-full bg-[#F8C8DC]/70 text-xs font-extrabold shadow-2xs">
-                        {eventData?.reveal_enabled ? '👀 เปิดให้ดูผลแล้ว' : '🤫 ยังไม่เปิดเผยผล'}
-                      </span>
-                    </div>
+                      <h1 className="text-3xl sm:text-4xl font-black tracking-tight mb-3">
+                        {eventData?.name || 'Gift Buddy 2027'}
+                      </h1>
+                      <p className="text-sm sm:text-base text-[#51443F]/80 max-w-2xl leading-relaxed mb-6">
+                        {eventData?.description || 'ร่วมส่งต่อความสุขและของขวัญสุดพิเศษ'}
+                      </p>
 
-                    <h1 className="text-3xl sm:text-5xl font-black tracking-tight text-[#51443F] pr-0 sm:pr-28">
-                      {eventData?.name || 'Gift Buddy 2027'}
-                    </h1>
-                    <p className="text-sm sm:text-base text-[#51443F]/80 leading-relaxed max-w-2xl">
-                      {eventData?.description}
-                    </p>
+                      <div className="flex flex-wrap gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setView('wishlist')}
+                          className="px-5 py-3 rounded-2xl bg-[#51443F] text-[#FFF9F0] font-bold text-sm shadow-md hover:opacity-95 cursor-pointer"
+                        >
+                          กรอก Wishlist ของฉัน
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setView('buddy')}
+                          className="px-5 py-3 rounded-2xl bg-[#FFE8A3] text-[#51443F] font-bold text-sm shadow-sm hover:opacity-95 cursor-pointer"
+                        >
+                          เปิดดูบัดดี้ของฉัน
+                        </button>
+                      </div>
+                    </section>
 
-                    <div className="p-5 sm:p-6 rounded-3xl bg-[#FFF9F0]/90 border-2 border-[#FFE8A3]/80 whitespace-pre-line text-sm leading-relaxed shadow-inner">
-                      <div className="font-extrabold text-[#51443F] mb-2">📜 กติกาการแลกของขวัญ</div>
-                      {eventData?.rules}
-                    </div>
+                    <section className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                      <div className="glass-card rounded-3xl p-5 border border-white shadow-sm">
+                        <div className="text-xs text-[#51443F]/60 font-bold">งบประมาณของขวัญ</div>
+                        <div className="text-xl font-extrabold mt-1">{eventData?.budget || '70 บาท'}</div>
+                      </div>
+                      <div className="glass-card rounded-3xl p-5 border border-white shadow-sm">
+                        <div className="text-xs text-[#51443F]/60 font-bold">สถานะการลงทะเบียน</div>
+                        <div className="text-xl font-extrabold mt-1">
+                          {eventData?.registration_status === 'OPEN' ? 'เปิดรับข้อมูล' : 'ปิดรับข้อมูล'}
+                        </div>
+                      </div>
+                      <div className="glass-card rounded-3xl p-5 border border-white shadow-sm">
+                        <div className="text-xs text-[#51443F]/60 font-bold">สถานะการจับฉลาก</div>
+                        <div className="text-xl font-extrabold mt-1">
+                          {eventData?.draw_status === 'COMPLETED' ? 'จับฉลากแล้ว' : 'รอจับฉลาก'}
+                        </div>
+                      </div>
+                    </section>
 
-                    <div className="flex flex-wrap gap-3 pt-1">
-                      <button
-                        onClick={() => setView('register')}
-                        className="px-6 py-3.5 rounded-2xl bg-[#51443F] hover:bg-[#3b302c] text-[#FFF9F0] font-bold text-sm shadow-md hover:-translate-y-0.5 transition cursor-pointer"
-                      >
-                        🎁 เปิดหน้ากรอก Wishlist
-                      </button>
-                      <button
-                        onClick={() => setView('reveal')}
-                        className="px-6 py-3.5 rounded-2xl bg-[#FFE8A3] hover:bg-[#ffd966] text-[#51443F] font-bold text-sm shadow-md hover:-translate-y-0.5 transition cursor-pointer"
-                      >
-                        ✨ ไปหน้าดูผลบัดดี้
-                      </button>
-                    </div>
+                    <section className="glass-card rounded-3xl p-6 border border-white shadow-sm space-y-2">
+                      <h2 className="text-lg font-extrabold">กติกาการร่วมสนุก</h2>
+                      <p className="text-sm text-[#51443F]/85 whitespace-pre-line leading-relaxed">
+                        {eventData?.rules || '1. เก็บความลับของบัดดี้\n2. เตรียมของขวัญตามงบประมาณที่กำหนด'}
+                      </p>
+                    </section>
                   </div>
                 )}
 
-                {view === 'register' && (
-                  <div className="max-w-xl mx-auto glass-card rounded-[2rem] p-6 sm:p-8 border-2 border-white shadow-xl space-y-5 animate-fadeIn">
-                    <h2 className="text-2xl font-extrabold">ลงทะเบียนและกรอก Wishlist</h2>
-
-                    <div className="space-y-2">
-                      <label className="block text-xs font-bold">Private Link / Token ของคุณ</label>
-                      <div className="flex gap-2">
-                        <input
-                          value={tokenInput}
-                          onChange={(e) => {
-                            const v = e.target.value;
-                            const clean = v.includes('token=') ? decodeURIComponent(v.split('token=')[1].split('&')[0]).trim() : v;
-                            setTokenInput(clean);
-                          }}
-                          placeholder="วางลิงก์ส่วนตัวหรือ Token..."
-                          className="flex-1 px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => verifyParticipantToken(tokenInput)}
-                          className="px-5 py-2.5 rounded-2xl bg-[#51443F] text-[#FFF9F0] font-bold text-sm cursor-pointer"
-                        >
-                          ตรวจสอบ
-                        </button>
-                      </div>
+                {view === 'wishlist' && (
+                  <div className="max-w-2xl mx-auto space-y-5 animate-fadeIn">
+                    <div className="text-center space-y-1">
+                      <h1 className="text-2xl sm:text-3xl font-extrabold">กรอก Wishlist ของคุณ</h1>
+                      <p className="text-xs sm:text-sm text-[#51443F]/70">
+                        เข้าใช้งานผ่านลิงก์ส่วนตัว (?token=...) เพื่อบันทึกและแก้ไข Wishlist ได้จนกว่าจะจับฉลาก
+                      </p>
                     </div>
 
-                    {verifiedParticipant && (
-                      <form onSubmit={handleSaveWishlist} className="space-y-4 pt-2 border-t">
-                        <div className="p-3 rounded-2xl bg-[#CDEDE0]/60 text-xs sm:text-sm font-bold flex items-center justify-between">
-                          <span>สวัสดี {verifiedParticipant.nickname}</span>
-                          <span>สถานะ: {verifiedParticipant.registration_status === 'REGISTERED' ? 'กรอกครบแล้ว' : 'รอกรอกข้อมูล'}</span>
+                    {!verifiedParticipant ? (
+                      <div className="glass-card rounded-3xl p-6 border-2 border-white shadow-sm space-y-3">
+                        <label className="block text-xs font-bold">วางลิงก์ส่วนตัวหรือรหัส Token ของคุณ</label>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="text"
+                            value={tokenInput}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              const tok = raw.includes('token=') ? raw.split('token=')[1].split('&')[0] : raw;
+                              setTokenInput(tok);
+                            }}
+                            placeholder="วางลิงก์ส่วนตัวที่มี ?token=... ที่นี่"
+                            className="flex-1 px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => loadParticipantByToken(tokenInput, false)}
+                            className="px-5 py-2.5 rounded-2xl bg-[#51443F] text-[#FFF9F0] font-bold text-sm cursor-pointer"
+                          >
+                            ยืนยันลิงก์
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <form onSubmit={handleSaveWishlist} className="glass-card rounded-3xl p-6 sm:p-8 border-2 border-white shadow-lg space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#51443F]/10">
+                          <div>
+                            <div className="text-xs text-[#51443F]/60">ผู้ใช้งาน</div>
+                            <div className="font-extrabold text-base">{verifiedParticipant.display_name}</div>
+                          </div>
+                          <span className={`px-3 py-1 rounded-full text-xs font-bold ${
+                            verifiedParticipant.registration_status === 'REGISTERED'
+                              ? 'bg-[#CDEDE0] text-emerald-950'
+                              : 'bg-[#FFE8A3] text-amber-950'
+                          }`}>
+                            {verifiedParticipant.registration_status === 'REGISTERED' ? 'กรอกครบแล้ว' : 'ยังไม่กรอก Wishlist'}
+                          </span>
                         </div>
 
-                        {eventData?.draw_status === 'COMPLETED' && (
-                          <div className="p-3 rounded-2xl bg-amber-100 text-amber-950 text-xs font-bold">
-                            จับฉลากและล็อกผลแล้ว ไม่สามารถแก้ไข Wishlist ได้อีก
+                        {(eventData?.draw_status === 'COMPLETED' || eventData?.registration_status === 'CLOSED') && (
+                          <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-900">
+                            จับฉลากหรือปิดลงทะเบียนแล้ว จึงไม่สามารถแก้ไข Wishlist เพิ่มเติมได้
                           </div>
                         )}
 
-                        <div>
-                          <label className="block text-xs font-bold mb-1">ชื่อเล่น *</label>
-                          <input
-                            required
-                            disabled={eventData?.draw_status === 'COMPLETED'}
-                            value={wishlistForm.nickname}
-                            onChange={(e) => setWishlistForm({ ...wishlistForm, nickname: e.target.value })}
-                            className="w-full px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-bold mb-1">ชื่อที่ใช้เรียก</label>
-                          <input
-                            disabled={eventData?.draw_status === 'COMPLETED'}
-                            value={wishlistForm.display_name}
-                            onChange={(e) => setWishlistForm({ ...wishlistForm, display_name: e.target.value })}
-                            className="w-full px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
-                          />
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-bold mb-1">ชื่อเล่น</label>
+                            <input
+                              type="text"
+                              required
+                              disabled={eventData?.draw_status === 'COMPLETED' || eventData?.registration_status === 'CLOSED'}
+                              value={wishlistForm.nickname}
+                              onChange={(e) => setWishlistForm({ ...wishlistForm, nickname: e.target.value })}
+                              className="w-full px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-bold mb-1">ชื่อที่ใช้เรียก</label>
+                            <input
+                              type="text"
+                              required
+                              disabled={eventData?.draw_status === 'COMPLETED' || eventData?.registration_status === 'CLOSED'}
+                              value={wishlistForm.display_name}
+                              onChange={(e) => setWishlistForm({ ...wishlistForm, display_name: e.target.value })}
+                              className="w-full px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
+                            />
+                          </div>
                         </div>
 
                         <div>
                           <label className="block text-xs font-bold mb-1">สิ่งที่อยากได้ (Wishlist) *</label>
                           <textarea
-                            required
                             rows={3}
-                            disabled={eventData?.draw_status === 'COMPLETED'}
+                            required
+                            disabled={eventData?.draw_status === 'COMPLETED' || eventData?.registration_status === 'CLOSED'}
                             value={wishlistForm.wishlist}
                             onChange={(e) => setWishlistForm({ ...wishlistForm, wishlist: e.target.value })}
-                            placeholder="ระบุของขวัญที่อยากได้..."
-                            className="w-full p-3 rounded-2xl border bg-[#FFF9F0] text-sm"
+                            placeholder="ระบุสิ่งที่อยากได้..."
+                            className="w-full px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
                           />
                         </div>
 
                         <div>
                           <label className="block text-xs font-bold mb-1">สิ่งที่ไม่ชอบ / แพ้</label>
                           <input
-                            disabled={eventData?.draw_status === 'COMPLETED'}
+                            type="text"
+                            disabled={eventData?.draw_status === 'COMPLETED' || eventData?.registration_status === 'CLOSED'}
                             value={wishlistForm.dislikes}
                             onChange={(e) => setWishlistForm({ ...wishlistForm, dislikes: e.target.value })}
+                            placeholder="เช่น แพ้อาหารทะเล, ไม่ชอบสี..."
                             className="w-full px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
                           />
                         </div>
 
-                        {eventData?.draw_status !== 'COMPLETED' && (
-                          <button type="submit" className="w-full py-3 rounded-2xl bg-[#51443F] text-[#FFF9F0] font-bold cursor-pointer">
-                            บันทึกข้อมูล Wishlist
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-bold mb-1">ความชอบส่วนตัว</label>
+                            <input
+                              type="text"
+                              disabled={eventData?.draw_status === 'COMPLETED' || eventData?.registration_status === 'CLOSED'}
+                              value={wishlistForm.preferences}
+                              onChange={(e) => setWishlistForm({ ...wishlistForm, preferences: e.target.value })}
+                              className="w-full px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-bold mb-1">หมายเหตุ</label>
+                            <input
+                              type="text"
+                              disabled={eventData?.draw_status === 'COMPLETED' || eventData?.registration_status === 'CLOSED'}
+                              value={wishlistForm.notes}
+                              onChange={(e) => setWishlistForm({ ...wishlistForm, notes: e.target.value })}
+                              className="w-full px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
+                            />
+                          </div>
+                        </div>
+
+                        {eventData?.draw_status !== 'COMPLETED' && eventData?.registration_status !== 'CLOSED' && (
+                          <button
+                            type="submit"
+                            disabled={isBusy}
+                            className="w-full py-3 rounded-2xl bg-[#51443F] text-[#FFF9F0] font-bold text-sm shadow-md cursor-pointer"
+                          >
+                            {isBusy ? 'กำลังบันทึก...' : 'บันทึกข้อมูล Wishlist'}
                           </button>
                         )}
                       </form>
@@ -819,147 +920,183 @@
                   </div>
                 )}
 
-                {view === 'reveal' && (
-                  <div className="max-w-xl mx-auto glass-card rounded-[2rem] p-6 sm:p-8 border-2 border-white shadow-xl text-center space-y-5 animate-fadeIn">
-                    <h2 className="text-2xl font-extrabold">ดูผลบัดดี้ของฉัน</h2>
-
-                    <div className="flex gap-2">
-                      <input
-                        value={tokenInput}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          const clean = v.includes('token=') ? decodeURIComponent(v.split('token=')[1].split('&')[0]).trim() : v;
-                          setTokenInput(clean);
-                        }}
-                        placeholder="วางลิงก์ส่วนตัวหรือ Token ของคุณ..."
-                        className="flex-1 px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleRevealBuddy}
-                        className="px-5 py-2.5 rounded-2xl bg-[#51443F] text-[#FFF9F0] font-bold text-sm cursor-pointer"
-                      >
-                        เปิดดูผล
-                      </button>
+                {view === 'buddy' && (
+                  <div className="max-w-xl mx-auto space-y-5 animate-fadeIn">
+                    <div className="text-center space-y-1">
+                      <h1 className="text-2xl sm:text-3xl font-extrabold">เปิดดูบัดดี้ของฉัน</h1>
+                      <p className="text-xs sm:text-sm text-[#51443F]/70">
+                        ดูได้เฉพาะคู่ของคุณเอง หลังจาก Admin จับฉลากและกดเปิดเผยผลแล้วเท่านั้น
+                      </p>
                     </div>
 
-                    {buddyError && (
-                      <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold">
-                        {buddyError}
-                      </div>
-                    )}
+                    <div className="glass-card rounded-3xl p-6 sm:p-8 border-2 border-white shadow-lg space-y-4 text-center">
+                      {!boxOpened ? (
+                        <>
+                          <div className="w-24 h-24 mx-auto rounded-3xl bg-gradient-to-br from-[#F8C8DC] to-[#FFE8A3] flex items-center justify-center text-4xl animate-floatSlow shadow">
+                            🎀
+                          </div>
+                          <input
+                            type="password"
+                            value={tokenInput}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              const tok = raw.includes('token=') ? raw.split('token=')[1].split('&')[0] : raw;
+                              setTokenInput(tok);
+                            }}
+                            placeholder="วาง Private Token หรือลิงก์ส่วนตัวของคุณ"
+                            className="w-full px-4 py-3 rounded-2xl border bg-[#FFF9F0] text-center text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleRevealBuddy}
+                            disabled={isBusy || !tokenInput.trim()}
+                            className="w-full py-3.5 rounded-2xl bg-[#51443F] text-[#FFF9F0] font-extrabold text-sm shadow-md cursor-pointer"
+                          >
+                            {isBusy ? 'กำลังตรวจสอบ...' : 'เปิดดูผล'}
+                          </button>
+                          {buddyError && (
+                            <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                              {buddyError}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        buddyResult && (
+                          <div className="space-y-4 text-left animate-fadeIn">
+                            <div className="p-5 rounded-3xl bg-gradient-to-r from-[#F8C8DC]/60 to-[#FFE8A3]/60 text-center">
+                              <div className="text-xs font-bold text-[#51443F]/75">
+                                สวัสดี {buddyResult.giver.nickname} — บัดดี้ของคุณคือ
+                              </div>
+                              <div className="text-2xl sm:text-3xl font-black text-[#D96B98] mt-1">
+                                🎁 {buddyResult.receiver.display_name}
+                              </div>
+                              <div className="text-xs font-semibold text-[#51443F]/70 mt-0.5">
+                                ({buddyResult.receiver.nickname})
+                              </div>
+                            </div>
 
-                    {boxOpened && buddyResult?.ok && (
-                      <div className="p-6 rounded-3xl bg-gradient-to-br from-[#FFF9F0] via-[#FFE8A3]/35 to-[#F8C8DC]/35 border-2 border-[#F8C8DC] space-y-2 text-left shadow-md animate-fadeIn">
-                        <div className="text-xs font-bold text-[#51443F]/60">
-                          สวัสดี {buddyResult.giver.nickname} — บัดดี้ของคุณคือ
-                        </div>
-                        <div className="text-3xl font-black text-[#D96B98]">{buddyResult.receiver.display_name}</div>
-                        <div className="text-sm font-bold pt-2">Wishlist: {buddyResult.receiver.wishlist || '-'}</div>
-                        <div className="text-xs text-rose-800">ไม่ชอบ/แพ้: {buddyResult.receiver.dislikes || '-'}</div>
-                      </div>
-                    )}
+                            <div className="p-4 rounded-2xl bg-[#FFF9F0] border border-[#FFE8A3]">
+                              <div className="text-xs font-extrabold text-amber-900 mb-1">Wishlist ของบัดดี้</div>
+                              <div className="text-sm whitespace-pre-line">{buddyResult.receiver.wishlist || '-'}</div>
+                            </div>
+
+                            <div className="p-4 rounded-2xl bg-rose-50/70 border border-rose-200">
+                              <div className="text-xs font-extrabold text-rose-900 mb-1">สิ่งที่ไม่ชอบ / แพ้</div>
+                              <div className="text-sm">{buddyResult.receiver.dislikes || '-'}</div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => setBoxOpened(false)}
+                              className="w-full py-2.5 rounded-2xl border text-xs font-bold cursor-pointer"
+                            >
+                              ซ่อนผล
+                            </button>
+                          </div>
+                        )
+                      )}
+                    </div>
                   </div>
                 )}
 
                 {view === 'admin' && (
                   <div className="space-y-6 animate-fadeIn">
                     {!isAdminVerified ? (
-                      <form onSubmit={handleAdminSignIn} className="max-w-md mx-auto glass-card rounded-[2rem] p-6 sm:p-8 border-2 border-white shadow-xl space-y-4">
-                        <h2 className="text-xl font-extrabold text-center">เข้าสู่ระบบ Admin (Supabase Auth)</h2>
-                        <input
-                          type="email"
-                          required
-                          value={loginEmail}
-                          onChange={(e) => setLoginEmail(e.target.value)}
-                          placeholder="อีเมล Admin"
-                          className="w-full px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
-                        />
-                        <input
-                          type="password"
-                          required
-                          value={loginPassword}
-                          onChange={(e) => setLoginPassword(e.target.value)}
-                          placeholder="รหัสผ่าน Admin"
-                          className="w-full px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
-                        />
-                        <button type="submit" className="w-full py-3 rounded-2xl bg-[#51443F] text-[#FFF9F0] font-bold cursor-pointer">
-                          เข้าสู่ระบบ
+                      <form onSubmit={handleAdminLogin} className="max-w-md mx-auto glass-card rounded-3xl p-6 sm:p-8 border-2 border-white shadow-lg space-y-4">
+                        <h1 className="text-2xl font-extrabold text-center">เข้าสู่ระบบ Admin</h1>
+                        <p className="text-xs text-center text-[#51443F]/70">
+                          ล็อกอินด้วยบัญชีที่อยู่ในตาราง <code className="font-mono">public.admins</code>
+                        </p>
+                        <div>
+                          <label className="block text-xs font-bold mb-1">อีเมล Admin</label>
+                          <input
+                            type="email"
+                            required
+                            value={loginEmail}
+                            onChange={(e) => setLoginEmail(e.target.value)}
+                            className="w-full px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold mb-1">รหัสผ่าน</label>
+                          <input
+                            type="password"
+                            required
+                            value={loginPassword}
+                            onChange={(e) => setLoginPassword(e.target.value)}
+                            className="w-full px-4 py-2.5 rounded-2xl border bg-[#FFF9F0] text-sm"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={isBusy}
+                          className="w-full py-3 rounded-2xl bg-[#51443F] text-[#FFF9F0] font-bold text-sm cursor-pointer"
+                        >
+                          {isBusy ? 'กำลังเข้าสู่ระบบ...' : 'เข้าสู่ระบบ'}
                         </button>
                       </form>
                     ) : (
                       <div className="space-y-6">
-                        <div className="glass-card rounded-3xl p-6 border-2 border-white shadow-sm flex flex-wrap items-center justify-between gap-4">
+                        <div className="glass-card rounded-3xl p-5 border-2 border-white shadow-sm flex flex-wrap items-center justify-between gap-3">
                           <div>
-                            <h2 className="text-xl font-extrabold">แผงควบคุม Admin ({participants.length} คน)</h2>
-                            <p className="text-xs text-[#51443F]/70 mt-1">
-                              กรอกครบแล้ว: {registeredCount}/{participants.length} คน •
-                              จับฉลาก: {eventData?.draw_status === 'COMPLETED' ? 'ล็อกผลแล้ว' : 'ยังไม่จับ'} •
-                              การเปิดเผยผล: {eventData?.reveal_enabled ? 'เปิดให้สมาชิกดูแล้ว' : 'ปิดอยู่'}
-                            </p>
+                            <div className="text-xs font-bold text-emerald-700">ADMIN VERIFIED</div>
+                            <div className="font-extrabold text-lg">{adminUser?.email}</div>
+                            <div className="text-xs text-[#51443F]/70">
+                              สมาชิกทั้งหมด {participants.length} คน • ยังกรอกไม่ครบ {incompleteMembers.length} คน
+                            </div>
                           </div>
                           <button
                             type="button"
-                            onClick={handleAdminSignOut}
-                            className="px-4 py-2 rounded-xl bg-rose-50 text-rose-700 font-bold text-xs cursor-pointer"
+                            onClick={handleAdminLogout}
+                            className="px-4 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold cursor-pointer"
                           >
-                            ออกจากระบบ ({adminUser?.email})
+                            ออกจากระบบ
                           </button>
                         </div>
 
-                        {withdrawalAlert && (
-                          <div className="p-5 rounded-3xl bg-amber-100 border-2 border-amber-400 text-amber-950 space-y-3">
-                            <div className="font-extrabold text-sm">
-                              กรณีพิเศษ: มีสมาชิกถอนตัวหลังจับฉลาก ({withdrawalAlert.removedName})
-                            </div>
-                            <p className="text-xs">
-                              มีผู้ให้ที่ได้รับผลกระทบ {withdrawalAlert.affectedGiverIds.length} คน กรุณากดปุ่มด้านล่างเพื่อจัดคู่ใหม่เฉพาะผู้ที่ได้รับผลกระทบโดยไม่กระทบคู่คนอื่น
-                            </p>
-                            <button
-                              type="button"
-                              onClick={handleReassignAffected}
-                              className="px-4 py-2 rounded-xl bg-[#51443F] text-[#FFF9F0] font-bold text-xs cursor-pointer"
-                            >
-                              จัดคู่ใหม่เฉพาะผู้ที่ได้รับผลกระทบ
-                            </button>
-                          </div>
-                        )}
+                        <div className="glass-card rounded-3xl p-6 border-2 border-white shadow-sm space-y-4">
+                          <h2 className="font-extrabold text-lg">ควบคุมการจับฉลากและการเปิดเผยผล</h2>
 
-                        <div className="glass-card rounded-3xl p-6 border-2 border-white shadow-sm flex flex-wrap items-center justify-between gap-3">
-                          <div className="space-y-1">
-                            <div className="font-extrabold text-base">การจับฉลากและการเปิดเผยผล</div>
-                            <div className="text-xs text-[#51443F]/70">
-                              {allReadyToDraw
-                                ? 'พร้อมจับฉลาก (สมาชิกทุกคนกรอกข้อมูลครบแล้ว)'
-                                : `ยังไม่พร้อมจับฉลาก (ต้องมีอย่างน้อย 3 คน และกรอกครบทุกคน — เหลืออีก ${Math.max(0, participants.length - registeredCount)} คน)`}
-                            </div>
-                          </div>
-
-                          <div className="flex flex-wrap gap-2">
-                            {eventData?.draw_status !== 'COMPLETED' ? (
+                          {eventData?.draw_status !== 'COMPLETED' ? (
+                            <div className="space-y-3">
+                              <div className="text-xs text-[#51443F]/75">
+                                {incompleteMembers.length > 0
+                                  ? `ยังมีสมาชิก ${incompleteMembers.length} คนที่ยังกรอกข้อมูลไม่ครบ จึงยังไม่สามารถจับฉลากได้`
+                                  : participants.length < 3
+                                  ? 'ต้องมีสมาชิกอย่างน้อย 3 คนขึ้นไป'
+                                  : 'พร้อมจับฉลาก (สมาชิกทุกคนกรอกข้อมูลครบแล้ว)'}
+                              </div>
                               <button
                                 type="button"
-                                disabled={!allReadyToDraw}
+                                disabled={!canDrawNow || isBusy}
                                 onClick={handleCommitDraw}
-                                className="px-5 py-2.5 rounded-2xl bg-[#51443F] disabled:opacity-40 text-[#FFF9F0] font-bold text-xs sm:text-sm cursor-pointer"
+                                className="px-6 py-3 rounded-2xl bg-[#51443F] disabled:opacity-40 text-[#FFF9F0] font-bold text-sm shadow cursor-pointer"
                               >
                                 จับฉลากและล็อกผลถาวร
                               </button>
-                            ) : (
-                              <>
+                            </div>
+                          ) : (
+                            <div className="space-y-4">
+                              <div className="p-3.5 rounded-2xl bg-[#CDEDE0]/60 text-xs font-bold text-emerald-950">
+                                จับฉลากและล็อกผลถาวรเรียบร้อยแล้ว
+                              </div>
+
+                              <div className="flex flex-wrap gap-2.5">
                                 {!eventData?.reveal_enabled ? (
                                   <button
                                     type="button"
+                                    disabled={isBusy}
                                     onClick={() => handleToggleReveal(true)}
-                                    className="px-5 py-2.5 rounded-2xl bg-[#FFE8A3] text-[#51443F] font-bold text-xs sm:text-sm cursor-pointer"
+                                    className="px-5 py-2.5 rounded-2xl bg-emerald-600 text-white font-bold text-xs cursor-pointer"
                                   >
                                     เปิดเผยผลให้สมาชิกดู
                                   </button>
                                 ) : (
                                   <button
                                     type="button"
+                                    disabled={isBusy}
                                     onClick={() => handleToggleReveal(false)}
-                                    className="px-5 py-2.5 rounded-2xl bg-amber-100 text-amber-900 font-bold text-xs sm:text-sm cursor-pointer"
+                                    className="px-5 py-2.5 rounded-2xl bg-amber-600 text-white font-bold text-xs cursor-pointer"
                                   >
                                     ปิดการเปิดเผยผลชั่วคราว
                                   </button>
@@ -967,39 +1104,42 @@
 
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    setShowAllAssignments((prev) => !prev);
-                                    if (eventData?.id) loadAdminAssignments(eventData.id);
-                                  }}
-                                  className="px-4 py-2.5 rounded-2xl bg-[#CDEDE0] text-[#51443F] font-bold text-xs sm:text-sm cursor-pointer"
+                                  disabled={isBusy}
+                                  onClick={handleLoadAllAssignments}
+                                  className="px-5 py-2.5 rounded-2xl bg-[#FFE8A3] text-[#51443F] font-bold text-xs cursor-pointer"
                                 >
-                                  {showAllAssignments ? 'ซ่อนผลจับฉลากทั้งหมด' : 'ดูผลจับฉลากทั้งหมด'}
+                                  ดูผลจับฉลากทั้งหมด
                                 </button>
-                              </>
-                            )}
-                          </div>
+                              </div>
+
+                              {showAllAssignments && (
+                                <div className="p-4 rounded-2xl bg-[#FFF9F0] border space-y-2 text-xs">
+                                  <div className="font-extrabold">ตารางคู่จับฉลากทั้งหมด ({allAssignments.length} คู่)</div>
+                                  {allAssignments.map((row, i) => (
+                                    <div key={row.assignment_id} className="flex justify-between py-1 border-b last:border-b-0">
+                                      <span>{i + 1}. {row.giver_display_name}</span>
+                                      <span className="font-bold text-[#D96B98]">→ {row.receiver_display_name}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
 
-                        {showAllAssignments && allAssignments.length > 0 && (
-                          <div className="bg-white/95 rounded-3xl p-6 border shadow-sm space-y-3">
-                            <h3 className="font-extrabold text-base">ผลจับฉลากทั้งหมด ({allAssignments.length} คู่)</h3>
-                            <div className="divide-y text-xs sm:text-sm">
-                              {allAssignments.map((row, idx) => (
-                                <div key={row.assignment_id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
-                                  <span>
-                                    <strong>{idx + 1}. {row.giver_display_name}</strong> → จับได้ <strong>{row.receiver_display_name}</strong>
-                                  </span>
-                                  <span className="text-xs text-[#51443F]/70">
-                                    {row.revealed_at ? 'เปิดดูผลแล้ว' : 'ยังไม่เปิดดูผล'}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
                         <div className="glass-card rounded-3xl p-6 border-2 border-white shadow-sm space-y-4">
-                          <h3 className="font-extrabold text-lg">รายชื่อสมาชิก & ลิงก์ส่วนตัว</h3>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h3 className="font-extrabold text-lg">รายชื่อสมาชิก & ลิงก์ส่วนตัว</h3>
+                            {participants.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setShowAllMemberDetails((prev) => !prev)}
+                                className="px-3.5 py-1.5 rounded-xl bg-[#FFE8A3]/80 hover:bg-[#FFE8A3] text-[#51443F] text-xs font-bold cursor-pointer"
+                              >
+                                {showAllMemberDetails ? 'ซ่อนข้อมูล Wishlist ทุกคน' : 'ดูข้อมูล Wishlist ทุกคน'}
+                              </button>
+                            )}
+                          </div>
 
                           {eventData?.draw_status !== 'COMPLETED' && (
                             <form onSubmit={handleAddMember} className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -1025,94 +1165,130 @@
                           <div className="divide-y">
                             {participants.map((p, idx) => {
                               const isComplete = p.registration_status === 'REGISTERED' && p.wishlist && p.wishlist.trim();
+                              const isDetailOpen = showAllMemberDetails || expandedMemberId === p.id;
                               const activePlain = sessionPlainTokens[p.id];
                               const shareUrl = activePlain
                                 ? `${window.location.origin}${window.location.pathname}?token=${encodeURIComponent(activePlain)}`
                                 : '';
 
                               return (
-                                <div key={p.id} className="py-3 flex flex-wrap items-center justify-between gap-2 text-sm">
-                                  {editingId === p.id ? (
-                                    <div className="flex flex-wrap gap-2 flex-1">
-                                      <input
-                                        value={editNick}
-                                        onChange={(e) => setEditNick(e.target.value)}
-                                        className="px-3 py-1.5 rounded-xl border text-xs"
-                                      />
-                                      <input
-                                        value={editDisplay}
-                                        onChange={(e) => setEditDisplay(e.target.value)}
-                                        className="px-3 py-1.5 rounded-xl border text-xs"
-                                      />
+                                <div key={p.id} className="py-3 space-y-2.5 text-sm">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    {editingId === p.id ? (
+                                      <div className="flex flex-wrap gap-2 flex-1">
+                                        <input
+                                          value={editNick}
+                                          onChange={(e) => setEditNick(e.target.value)}
+                                          className="px-3 py-1.5 rounded-xl border text-xs"
+                                        />
+                                        <input
+                                          value={editDisplay}
+                                          onChange={(e) => setEditDisplay(e.target.value)}
+                                          className="px-3 py-1.5 rounded-xl border text-xs"
+                                        />
+                                        <button
+                                          type="button"
+                                          onClick={() => handleUpdateMember(p.id)}
+                                          className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold cursor-pointer"
+                                        >
+                                          บันทึก
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingId(null)}
+                                          className="px-3 py-1.5 rounded-xl border text-xs cursor-pointer"
+                                        >
+                                          ยกเลิก
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div>
+                                        <span className="font-bold">{idx + 1}. {p.display_name}</span>
+                                        <span className="text-xs text-[#51443F]/60 ml-1.5">({p.nickname})</span>
+                                        <span className={`ml-2 px-2 py-0.5 rounded-full text-xs font-bold ${isComplete ? 'bg-[#CDEDE0]' : 'bg-[#FFE8A3]'}`}>
+                                          {isComplete ? 'กรอกครบแล้ว' : 'ยังไม่กรอก Wishlist'}
+                                        </span>
+                                      </div>
+                                    )}
+
+                                    <div className="flex flex-wrap gap-1.5">
                                       <button
                                         type="button"
-                                        onClick={() => handleUpdateMember(p.id)}
-                                        className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold cursor-pointer"
+                                        onClick={() => setExpandedMemberId((prev) => (prev === p.id ? null : p.id))}
+                                        className="px-2.5 py-1 rounded-lg bg-[#FFF9F0] border border-[#51443F]/20 hover:bg-[#FFE8A3]/50 text-xs font-bold cursor-pointer"
                                       >
-                                        บันทึก
+                                        {isDetailOpen ? 'ซ่อนข้อมูล' : 'ดูข้อมูล'}
                                       </button>
+
+                                      {shareUrl ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            copyTextFallback(shareUrl);
+                                            notify(`คัดลอกลิงก์ส่วนตัวของ ${p.nickname} แล้ว`);
+                                          }}
+                                          className="px-3 py-1 rounded-lg bg-[#F8C8DC]/60 hover:bg-[#F8C8DC] text-xs font-bold cursor-pointer"
+                                        >
+                                          คัดลอกลิงก์
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRotateMemberLink(p)}
+                                          className="px-3 py-1 rounded-lg border text-xs font-bold cursor-pointer"
+                                        >
+                                          สร้างลิงก์ส่งให้เพื่อน
+                                        </button>
+                                      )}
+
+                                      {eventData?.draw_status !== 'COMPLETED' && editingId !== p.id && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingId(p.id);
+                                            setEditNick(p.nickname);
+                                            setEditDisplay(p.display_name);
+                                          }}
+                                          className="px-2.5 py-1 rounded-lg border text-xs cursor-pointer"
+                                        >
+                                          แก้ไข
+                                        </button>
+                                      )}
+
                                       <button
                                         type="button"
-                                        onClick={() => setEditingId(null)}
-                                        className="px-3 py-1.5 rounded-xl border text-xs cursor-pointer"
+                                        onClick={() => handleDeleteMember(p, false)}
+                                        className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold cursor-pointer"
                                       >
-                                        ยกเลิก
+                                        ลบ
                                       </button>
                                     </div>
-                                  ) : (
-                                    <div>
-                                      <span className="font-bold">{idx + 1}. {p.display_name}</span>
-                                      <span className="text-xs text-[#51443F]/60 ml-1.5">({p.nickname})</span>
-                                      <span className={`ml-2 px-2 py-0.5 rounded-full text-xs font-bold ${isComplete ? 'bg-[#CDEDE0]' : 'bg-[#FFE8A3]'}`}>
-                                        {isComplete ? 'กรอกครบแล้ว' : 'ยังไม่กรอก Wishlist'}
-                                      </span>
+                                  </div>
+
+                                  {isDetailOpen && (
+                                    <div className="p-3.5 rounded-2xl bg-[#FFF9F0] border border-[#51443F]/10 text-xs space-y-1.5">
+                                      <div>
+                                        <span className="font-bold text-[#51443F]">🎁 สิ่งที่อยากได้ (Wishlist): </span>
+                                        <span className="whitespace-pre-line">{p.wishlist?.trim() || 'ยังไม่ระบุ'}</span>
+                                      </div>
+                                      <div>
+                                        <span className="font-bold text-rose-800">🚫 สิ่งที่ไม่ชอบ / แพ้: </span>
+                                        <span>{p.dislikes?.trim() || '-'}</span>
+                                      </div>
+                                      {p.preferences?.trim() && (
+                                        <div>
+                                          <span className="font-bold text-emerald-800">✨ ความชอบส่วนตัว: </span>
+                                          <span>{p.preferences}</span>
+                                        </div>
+                                      )}
+                                      {p.notes?.trim() && (
+                                        <div>
+                                          <span className="font-bold text-[#51443F]">📝 หมายเหตุ: </span>
+                                          <span>{p.notes}</span>
+                                        </div>
+                                      )}
                                     </div>
                                   )}
-
-                                  <div className="flex flex-wrap gap-1.5">
-                                    {shareUrl ? (
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          navigator.clipboard?.writeText(shareUrl);
-                                          notify(`คัดลอกลิงก์ส่วนตัวของ ${p.nickname} แล้ว`);
-                                        }}
-                                        className="px-3 py-1 rounded-lg bg-[#F8C8DC]/60 hover:bg-[#F8C8DC] text-xs font-bold cursor-pointer"
-                                      >
-                                        คัดลอกลิงก์
-                                      </button>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        onClick={() => handleRotateMemberLink(p)}
-                                        className="px-3 py-1 rounded-lg border text-xs font-bold cursor-pointer"
-                                      >
-                                        สร้างลิงก์ส่งให้เพื่อน
-                                      </button>
-                                    )}
-
-                                    {eventData?.draw_status !== 'COMPLETED' && editingId !== p.id && (
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setEditingId(p.id);
-                                          setEditNick(p.nickname);
-                                          setEditDisplay(p.display_name);
-                                        }}
-                                        className="px-2.5 py-1 rounded-lg border text-xs cursor-pointer"
-                                      >
-                                        แก้ไข
-                                      </button>
-                                    )}
-
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteMember(p, false)}
-                                      className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold cursor-pointer"
-                                    >
-                                      ลบ
-                                    </button>
-                                  </div>
                                 </div>
                               );
                             })}
